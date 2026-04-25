@@ -1,0 +1,110 @@
+{
+  "projectType": "framework",
+  "projectName": "ActualLab.Fusion",
+  "projectDescription": "A .NET framework that adds real-time caching, automatic dependency tracking, and distributed state synchronization to Blazor and MAUI apps with minimal code changes.",
+  "theme": "palm",
+  "primaryColor": "#e6c53c",
+  "lightColor": "#301905",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "packages"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/compute-services",
+              "concepts/computed-values",
+              "concepts/states-and-invalidation"
+            ]
+          },
+          {
+            "group": "Distributed & RPC",
+            "pages": [
+              "distributed/rpc-overview",
+              "distributed/compute-service-clients",
+              "distributed/operations-framework"
+            ]
+          },
+          {
+            "group": "Blazor Integration",
+            "pages": [
+              "blazor/components",
+              "blazor/ui-commander",
+              "blazor/authentication"
+            ]
+          },
+          {
+            "group": "Advanced",
+            "pages": [
+              "advanced/entity-framework",
+              "advanced/typescript-client",
+              "advanced/interceptors-proxies",
+              "advanced/performance",
+              "advanced/scaling"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "API Reference",
+            "pages": [
+              "reference/core",
+              "reference/fusion",
+              "reference/rpc",
+              "reference/commandr",
+              "reference/blazor",
+              "reference/entity-framework"
+            ]
+          },
+          {
+            "group": "Resources",
+            "pages": [
+              "reference/changelog",
+              "reference/samples"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Automatic dependency tracking and cascading cache invalidation with zero manual wiring",
+    "Real-time state synchronization from server to all connected clients without SignalR hubs or custom pub/sub",
+    "ActualLab.Rpc protocol: 2-7x faster than gRPC and SignalR for calls and streaming",
+    "Transparent caching delivering 1,000x-8,000x throughput improvements over plain DB/RPC calls",
+    "Single codebase supporting Blazor Server, WebAssembly, and MAUI (iOS, Android, Windows, macOS)",
+    "Offline mode with persistent client-side caching (IndexedDB, SQLite) out of the box",
+    "Multi-host invalidation via Operations Framework for reliable distributed deployments",
+    "TypeScript/React client for consuming Fusion Compute Services from JavaScript frontends"
+  ],
+  "publicApiSurface": [
+    "IComputeService — tagging interface marking compute service classes",
+    "[ComputeMethod] — attribute enabling caching and dependency tracking on virtual async methods",
+    "Computed<T> — cached computation result with invalidation support",
+    "Invalidation.Begin() — opens an invalidation scope to mark computed values as stale",
+    "services.AddFusion() — registers Fusion services in the DI container",
+    "FusionBuilder.AddService<T>() — registers a compute service",
+    "ComputedStateComponent<T> — Blazor base component with auto-updating ComputedState",
+    "MutableState<T> — manually settable reactive state",
+    "ICommander / [CommandHandler] — CQRS command execution pipeline",
+    "IRpcService — marker interface for RPC-invocable services",
+    "RpcStream<T> — typed streaming RPC with batched delivery",
+    "RpcHub — central hub managing RPC peers and service registry",
+    "DbHub<TDbContext> — EF Core integration hub for operation-scoped DB access",
+    "IAuth / IAuthBackend — authentication service contracts with real-time session sync",
+    "Session — user session abstraction for Fusion authentication"
+  ]
+}

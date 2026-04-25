@@ -1,0 +1,292 @@
+---
+title: "ActualLab.Core API reference"
+description: "Reference for all public types in ActualLab.Core: Result<T>, Option<T>, time abstractions, async primitives, serialization, and networking utilities."
+---
+
+`ActualLab.Core` is the foundational package for the entire ActualLab.Fusion ecosystem. It provides the essential primitives that every other package depends on — from result types and time abstractions to async utilities, serialization infrastructure, and resilience helpers. Any project using Fusion, CommandR, or ActualLab.Rpc transitively references this package, so its types are available everywhere.
+
+**NuGet package:** [`ActualLab.Core`](https://www.nuget.org/packages/ActualLab.Core/)
+
+---
+
+## Result, Option, Requirement
+
+These three types form the backbone of value-oriented error handling throughout the library.
+
+<ResponseField name="Result<T>" type="struct">
+  Holds the outcome of a computation — either a value of type `T` or an `Exception`. Analogous to a discriminated union. Use `result.Value` to get the value (throws if error), `result.Error` to get the exception (null if success), or `result.IsOk` / `result.HasError` to branch.
+
+  ```csharp
+  var ok  = Result.New(42);
+  var err = Result.NewError<int>(new InvalidOperationException("oops"));
+
+  if (ok.IsOk)
+      Console.WriteLine(ok.Value); // 42
+  ```
+</ResponseField>
+
+<ResponseField name="Option<T>" type="struct">
+  An optional value — either `Some(value)` or `None`. Designed to eliminate `null` checks in API contracts and computed pipelines. Use `option.HasValue`, `option.Value`, or `option.ValueOrDefault`.
+
+  ```csharp
+  Option<int> some = Option.Some(7);
+  Option<int> none = Option.None<int>();
+
+  var display = some.HasValue ? some.Value.ToString() : "nothing";
+  ```
+</ResponseField>
+
+<ResponseField name="Requirement<T>" type="record">
+  A validation constraint that throws a configurable exception when a value fails a predicate. Used throughout the library to enforce preconditions. Call `requirement.Check(value)` or use `RequireExt` extension methods on values and tasks.
+</ResponseField>
+
+---
+
+## Time abstractions
+
+All time-related types live in the `ActualLab.Time` namespace and are designed to be clock-injection-friendly for testing.
+
+| Type | Description |
+|------|-------------|
+| `Moment` (struct) | UTC timestamp represented as ticks since Unix epoch. Comparable, serializable, and arithmetic-friendly. |
+| `CpuTimestamp` (struct) | High-resolution monotonic elapsed time based on `Stopwatch`. Does not represent wall-clock time. |
+| `MomentClock` | Abstract base for clocks that produce `Moment` values. All implementations are DI-friendly. |
+| `SystemClock` | Real UTC clock backed by `DateTime.UtcNow`. Used as the default in production. |
+| `CoarseSystemClock` | Low-overhead clock that updates on a shared background timer tick — useful for logging and metrics where nanosecond precision is not required. |
+| `ServerClock` | A `MomentClock` with a configurable offset, enabling client-side simulations of server time. |
+| `MomentClockSet` | A DI-friendly container grouping `SystemClock`, `CpuClock`, `CoarseCpuClock`, and `ServerClock`. Inject and pass as a single dependency. |
+| `RetryDelaySeq` (record) | Generates delay sequences for retry loops. Supports fixed delays, exponential backoff, and jitter. |
+| `TimerSet<T>` | Priority-based timer set backed by a radix heap. Efficient scheduling of future callbacks. |
+| `ConcurrentTimerSet<T>` | Sharded, thread-safe variant of `TimerSet<T>`. |
+| `TickSource` | A shared coalesced timer tick that multiple consumers can subscribe to without creating individual timers. |
+
+```csharp
+// Inject via DI
+var clocks = services.GetRequiredService<MomentClockSet>();
+var now = clocks.SystemClock.Now; // Moment (UTC)
+
+// Retry delays
+var delays = RetryDelaySeq.Exp(0.5, 5); // 0.5s → 5s exponential
+```
+
+---
+
+## Collections
+
+Specialized collections in `ActualLab.Collections` designed for high performance or serializable API contracts.
+
+### API contract collections
+
+These types serialize cleanly over JSON and MessagePack and are intended for use in shared interfaces between client and server.
+
+| Type | Description |
+|------|-------------|
+| `ApiList<T>` | Serializable list for API contracts. |
+| `ApiMap<TKey, TValue>` | Serializable dictionary with sorted enumeration. |
+| `ApiSet<T>` | Serializable hash set with sorted enumeration. |
+| `ApiNullable<T>` / `ApiNullable8<T>` | Nullable wrapper that serializes reliably across all Fusion serialization formats. |
+| `ApiArray<T>` | Immutable array with API-friendly serialization. |
+
+### In-memory collections
+
+| Type | Description |
+|------|-------------|
+| `PropertyBag` (struct) | Immutable typed property bag serialized with type-decorated keys. Used in `Session` and `SessionInfo`. |
+| `MutablePropertyBag` | Thread-safe mutable `PropertyBag` with change notifications. |
+| `OptionSet` | Thread-safe mutable set of named options, backed by `PropertyBag`. |
+| `RingBuffer<T>` (struct) | Fixed-capacity circular buffer with power-of-2 size. Zero-allocation for fixed-window queues. |
+| `ArrayBuffer<T>` (struct) | `ArrayPool<T>`-backed list-like buffer. Nearly zero-allocation for transient enumeration results. |
+| `ArrayOwner<T>` | Wraps a pooled array as `IMemoryOwner<T>`, returned to the pool on `Dispose`. |
+| `BinaryHeap<TPriority, TValue>` | Min-heap for priority queue scenarios. |
+| `FenwickTree<T>` | Binary indexed tree for efficient prefix sum queries. |
+| `ImmutableBimap<K, V>` | Bidirectional immutable dictionary. |
+| `HashSetSlim1..4<T>` (struct) | Compact inline hash sets; falls back to `HashSet<T>` beyond their fixed capacity. |
+| `FixedArray0..16<T>` (struct) | Fixed-size inline stack-allocated arrays. |
+
+---
+
+## Async primitives
+
+All async utilities live in `ActualLab.Async` or `ActualLab.Locking`.
+
+<ResponseField name="AsyncLock" type="class">
+  Semaphore-based async lock with optional reentry detection. Use with `await using var _ = await asyncLock.Lock(ct)` for automatic release.
+
+  ```csharp
+  var asyncLock = new AsyncLock(LockReentryMode.Unchecked);
+  await using var _ = await asyncLock.Lock(cancellationToken);
+  // critical section
+  ```
+</ResponseField>
+
+<ResponseField name="AsyncLockSet<TKey>" type="class">
+  A keyed set of `AsyncLock` instances — one lock per entity key. Ideal for per-entity concurrency without maintaining a dictionary of locks manually.
+</ResponseField>
+
+<ResponseField name="AsyncState<T>" type="class">
+  A linked-list node representing an async state that transitions to the next value. Supports `await asyncState.WhenNext()` to observe state changes without polling. Used internally in `RpcPeer` connection state tracking.
+</ResponseField>
+
+<ResponseField name="BatchProcessor<TIn, TOut>" type="class">
+  Collects concurrent requests and processes them in batches using a dynamically-scaled worker pool. Dramatically reduces database roundtrips when many callers request different entities simultaneously. Used by `DbEntityResolver`.
+
+  ```csharp
+  var processor = new BatchProcessor<string, User?> {
+      BatchSize = 64,
+      Worker = async (batch, ct) => {
+          var ids = batch.Select(i => i.Input).ToArray();
+          var users = await db.Users.Where(u => ids.Contains(u.Id)).ToListAsync(ct);
+          var dict = users.ToDictionary(u => u.Id);
+          foreach (var item in batch)
+              item.SetResult(dict.GetValueOrDefault(item.Input));
+      },
+  };
+  ```
+</ResponseField>
+
+<ResponseField name="AsyncChain" type="record struct">
+  A composable named async operation that can be retried, logged, delayed, and cancelled. Use `AsyncChain.From(...)` then chain `.Retry(...)`, `.Log(...)`, `.WithTimeout(...)`.
+</ResponseField>
+
+<ResponseField name="WorkerBase / IWorker" type="class">
+  Base class for long-running background workers. Override `RunInternal(CancellationToken)` to implement your loop. The base class handles start, stop, and disposal lifecycle.
+</ResponseField>
+
+---
+
+## Networking and resilience
+
+Types in `ActualLab.Resilience` classify and handle transient failures.
+
+<ResponseField name="Transiency" type="enum">
+  Classifies the nature of an exception: `Transient` (retry makes sense), `Terminal` (retrying won't help), or `Unknown`. Used throughout the RPC reconnection logic.
+</ResponseField>
+
+<ResponseField name="TransiencyResolver" type="class">
+  Inspects an `Exception` and returns its `Transiency`. The default implementation handles `OperationCanceledException`, `SocketException`, and similar network errors. Register custom resolvers to cover domain-specific transient failures.
+</ResponseField>
+
+<ResponseField name="Connector<T>" type="class">
+  Maintains a persistent connection object of type `T` with automatic reconnection on failure. Designed for sockets, HTTP clients, and database connections.
+</ResponseField>
+
+<ResponseField name="RetryDelayer" type="class">
+  Implements configurable retry delays with attempt counting and maximum delay capping.
+</ResponseField>
+
+<ResponseField name="RetryPolicy" type="record">
+  Combines a try count, per-try timeout, and a `RetryDelaySeq` into a reusable retry strategy. Pass to `AsyncChain.Retry(retryPolicy)`.
+</ResponseField>
+
+<ResponseField name="ChaosMaker" type="record">
+  Chaos engineering helper that randomly injects faults into operations. Use in tests to verify resilience.
+</ResponseField>
+
+---
+
+## Serialization
+
+Serialization infrastructure lives in `ActualLab.Serialization`. All formats are interchangeable at the interface level.
+
+### Core interfaces
+
+<ResponseField name="IByteSerializer<T>" type="interface">
+  Binary serialization contract. `Serialize(T value, IBufferWriter<byte> writer)` / `Deserialize(ReadOnlySequence<byte>)`. All RPC serialization is byte-oriented.
+</ResponseField>
+
+<ResponseField name="ITextSerializer<T>" type="interface">
+  Text serialization contract. `Serialize(T value)` returns a string; `Deserialize(string)` returns `T`.
+</ResponseField>
+
+<ResponseField name="ByteSerialized<T>" type="struct">
+  Lazy byte-serialization wrapper. Stores either the raw bytes or the deserialized value, serializing/deserializing on demand.
+</ResponseField>
+
+<ResponseField name="TextSerialized<T>" type="struct">
+  Lazy text-serialization wrapper. Same pattern as `ByteSerialized<T>` but for string-based formats.
+</ResponseField>
+
+<ResponseField name="TypeDecoratingSerializer" type="class">
+  Wraps another serializer and prefixes data with type information. Enables polymorphic deserialization without knowing the concrete type at the call site. Used by `PropertyBag`.
+</ResponseField>
+
+<ResponseField name="ExceptionInfo" type="class">
+  Serializable snapshot of an exception — type name, message, and stack trace. Enables transporting exceptions across RPC boundaries without requiring the exception type to exist on both ends.
+</ResponseField>
+
+### Concrete serializers
+
+| Type | Format | Notes |
+|------|--------|-------|
+| `SystemJsonSerializer` | JSON (System.Text.Json) | Default text serializer. |
+| `NewtonsoftJsonSerializer` | JSON (Newtonsoft.Json) | Alternative for projects already using JSON.NET. |
+| `MessagePackByteSerializer` | MessagePack (MessagePack-CSharp) | Default binary serializer for RPC (`msgpack6` format). |
+| `MemoryPackByteSerializer` | MemoryPack | High-performance binary format (`mempack6` format). |
+| `NerdbankMessagePackByteSerializer` | Nerdbank.MessagePack | Optional alternative to `MessagePackByteSerializer` (`nmsgpack6` format). Wire-compatible with `msgpack6`. |
+
+---
+
+## DI helpers
+
+| Type | Description |
+|------|-------------|
+| `ServiceResolver` | Encapsulates a service type plus an optional custom resolver delegate. Used to defer service lookup. |
+| `HostedServiceSet` | Groups multiple `IHostedService` instances so they can be started/stopped as a unit. |
+| `ServiceCollectionExt` | Extension methods for `IServiceCollection`: `AddAlias`, `AddScoped*`, `HasService`, etc. |
+| `ServiceProviderExt` | Extension methods for `IServiceProvider`: `Activate`, `GetOrActivate`, etc. |
+
+---
+
+## Text and IO
+
+| Type | Description |
+|------|-------------|
+| `Symbol` (struct) | An interned string with fast reference-equality comparison. Used as dictionary keys throughout the codebase. |
+| `FilePath` (struct) | Cross-platform file path abstraction with OS-aware normalization. |
+| `ListFormat` (struct) | Delimiter-based list serialization and parsing — used for command argument encoding. |
+| `Base64UrlEncoder` | URL-safe Base64 encoding per RFC 4648. |
+| `JsonString` | A raw JSON fragment wrapper that round-trips without re-serialization. |
+
+---
+
+## Identifiers and versioning
+
+| Type | Description |
+|------|-------------|
+| `HostId` (record) | Auto-generated unique identifier for a host process, prefixed with the machine name. Used in distributed operation logging. |
+| `VersionGenerator<T>` | Abstract version generator interface. |
+| `ClockBasedVersionGenerator` | Produces monotonically increasing `long` versions from system clock ticks. Used by `DbHub` for optimistic concurrency. |
+| `CpuTimestampBasedVersionGenerator` | Produces monotonically increasing `long` versions from `CpuTimestamp` ticks. Suitable for in-process-only versioning. |
+
+---
+
+## Reflection and codegen
+
+| Type | Description |
+|------|-------------|
+| `MemberwiseCopier` | Reflection-based property/field copier. Used to copy model objects during entity conversion. |
+| `Proxies` | Factory for creating proxy instances generated by `ActualLab.Generators`. |
+
+---
+
+## Sharding helpers
+
+| Type | Description |
+|------|-------------|
+| `ShardMap<TNode>` | Maps shard indices to nodes via consistent hashing. Supports `GreedyShardMapBuilder` and `RendezvousShardMapBuilder` strategies. |
+| `HashRing<T>` | Consistent hash ring. Used internally by `ShardMap<TNode>`. |
+
+<CardGroup cols={2}>
+  <Card title="ActualLab.Fusion API" href="/reference/fusion">
+    Compute services, Computed&lt;T&gt;, states, and the FusionBuilder.
+  </Card>
+  <Card title="ActualLab.Rpc API" href="/reference/rpc">
+    RpcHub, RpcPeer, RpcStream&lt;T&gt;, and the RpcBuilder.
+  </Card>
+  <Card title="NuGet packages" href="/packages">
+    Full list of packages and which to reference per project type.
+  </Card>
+  <Card title="Concepts: Compute services" href="/concepts/compute-services">
+    How compute services and caching work in practice.
+  </Card>
+</CardGroup>

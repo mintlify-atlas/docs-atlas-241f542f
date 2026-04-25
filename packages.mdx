@@ -1,0 +1,203 @@
+---
+title: "NuGet packages for ActualLab.Fusion"
+description: "All ActualLab.Fusion NuGet packages and their purpose. Guidance on which to install for Blazor Server, WebAssembly, MAUI, and EF Core scenarios."
+---
+
+`ActualLab.Fusion` is distributed as a set of focused NuGet packages. Each package targets a specific layer of the stack — shared abstractions, RPC transport, core Fusion, database integration, Blazor UI, and serialization. You only install what your project actually needs.
+
+All packages are published under the `actual_lab_fusion` tag and can be browsed at [nuget.org](https://www.nuget.org/packages?q=tags%3A%22actual_lab_fusion%22+Owner%3A%22Actual.chat%22).
+
+## Package reference
+
+### Shared infrastructure
+
+These packages provide the foundational abstractions used across all other Fusion packages.
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Core` | Base abstractions, result types, utility helpers, and extension methods used throughout the stack. |
+| `ActualLab.Generators` | Roslyn-based source generator that produces proxy types for compute service interception. Required at build time. |
+| `ActualLab.Interception` | Call interception API used by the source generator. Provides zero-boxing, minimal-allocation interceptors — the fastest available on .NET. |
+
+### ActualLab.Rpc
+
+`ActualLab.Rpc` is a standalone high-performance RPC framework built on WebSockets. It outperforms gRPC (7x) and SignalR (1.9x) for raw call throughput, and is used by Fusion to propagate invalidations across the network. You can use it independently of Fusion for pure RPC scenarios.
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Rpc` | Core RPC client: WebSocket transport, service client generation, and the client-side RPC channel. |
+| `ActualLab.Rpc.Server` | RPC server for ASP.NET Core: WebSocket endpoint middleware and server-side channel hosting. |
+| `ActualLab.Rpc.Server.NetFx` | RPC server for .NET Framework 4.x projects. Use instead of `ActualLab.Rpc.Server` on Framework targets. |
+
+### CommandR
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.CommandR` | MediatR-style command dispatcher that supports interface-based and method-based handlers, with unified pipeline behaviors and minimal boilerplate. Used internally by Fusion's Operations Framework. |
+
+### Core Fusion
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion` | Core Fusion abstractions: `Computed<T>`, `IComputeService`, `[ComputeMethod]`, `Invalidation`, states, and the Compute Service Client for use in shared/client assemblies. |
+| `ActualLab.Fusion.Server` | Server-side Fusion hosting: ASP.NET Core integration, `ActualLab.Rpc` server wiring, and Fusion's RPC service mode. References `ActualLab.Rpc.Server`. |
+
+### Database integration
+
+These packages extend Fusion with durable, multi-host invalidation through the **Operations Framework** — a pattern that records database operations and replicates invalidation signals to all nodes in a cluster.
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion.EntityFramework` | Operations Framework and EF Core integration: operation log, `DbOperationScope`, multi-host invalidation, and helpers for Fusion-aware `DbContext` usage. |
+| `ActualLab.Fusion.EntityFramework.Npgsql` | Additional PostgreSQL extensions: `LISTEN/NOTIFY`-based operation log tailing for lower-latency multi-host invalidation. |
+| `ActualLab.Fusion.EntityFramework.Redis` | Additional Redis extensions: Redis-based operation log tailing as an alternative to the PostgreSQL `LISTEN/NOTIFY` approach. |
+
+### Blazor integration
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion.Blazor` | Blazor UI components: `ComputedStateComponent<T>`, `MixedStateComponent<T>`, `FusionBlazorOptions`, and helpers for reactive Blazor UIs. |
+| `ActualLab.Fusion.Blazor.Authentication` | Blazor authentication integration: `IAuth` Compute Service, `AuthenticationStateProvider` implementation, and sign-in/sign-out UI support. |
+
+### Fusion extensions
+
+These packages add optional higher-level features built on top of core Fusion.
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion.Ext.Contracts` | Client-side contracts for Fusion extensions, including the `IAuth` interface. Reference from shared or client assemblies. |
+| `ActualLab.Fusion.Ext.Services` | Server-side implementations of Fusion extension services, including `IAuth`. Reference from server assemblies only. |
+
+### Serialization
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Serialization.NerdbankMessagePack` | Optional Nerdbank.MessagePack serialization support for `ActualLab.Rpc`. Registers the `nmsgpack6` and `nmsgpack6c` format identifiers as alternatives to the default MemoryPack serializer. |
+
+## Which packages do I need?
+
+The right set of packages depends on your project type. The most common scenarios are covered below.
+
+### Blazor Server app
+
+A Blazor Server app runs all Blazor rendering on the server, so it has direct access to server-side compute services. You need the core Fusion package, the server hosting package, and the Blazor UI package.
+
+```bash
+dotnet add package ActualLab.Fusion
+dotnet add package ActualLab.Fusion.Server
+dotnet add package ActualLab.Fusion.Blazor
+```
+
+If you use Entity Framework Core for your database, also add:
+
+```bash
+dotnet add package ActualLab.Fusion.EntityFramework
+```
+
+### Blazor WebAssembly app
+
+A WebAssembly app runs the UI in the browser and communicates with a server via `ActualLab.Rpc`. You need separate packages for the server project and the client project.
+
+**Server project:**
+
+```bash
+dotnet add package ActualLab.Fusion
+dotnet add package ActualLab.Fusion.Server
+```
+
+**Client (WASM) project:**
+
+```bash
+dotnet add package ActualLab.Fusion
+dotnet add package ActualLab.Fusion.Blazor
+```
+
+**Shared project** (service interfaces, DTOs):
+
+```bash
+dotnet add package ActualLab.Fusion
+```
+
+The `ActualLab.Fusion` package is referenced everywhere because it contains `IComputeService`, `[ComputeMethod]`, and the Compute Service Client that the browser project uses to consume server-side services.
+
+### MAUI app (iOS, Android, Windows, macOS)
+
+A MAUI app uses Compute Service Clients to replicate server-side state locally. The client-side setup mirrors the WebAssembly client above.
+
+**MAUI project:**
+
+```bash
+dotnet add package ActualLab.Fusion
+```
+
+**Server project:**
+
+```bash
+dotnet add package ActualLab.Fusion
+dotnet add package ActualLab.Fusion.Server
+```
+
+Offline mode is enabled through `ActualLab.Rpc`'s persistent caching configuration. See the [Fusion Samples](https://github.com/ActualLab/Fusion.Samples) for a complete MAUI example.
+
+### Standalone RPC (without Fusion compute services)
+
+If you only need the high-performance RPC transport without Fusion's caching and invalidation features:
+
+**Server:**
+
+```bash
+dotnet add package ActualLab.Rpc.Server
+```
+
+**Client:**
+
+```bash
+dotnet add package ActualLab.Rpc
+```
+
+### Multi-host server with EF Core and PostgreSQL
+
+For a distributed deployment where multiple server instances share a PostgreSQL database, use `LISTEN/NOTIFY`-based operation log tailing for low-latency cross-host invalidation:
+
+```bash
+dotnet add package ActualLab.Fusion.Server
+dotnet add package ActualLab.Fusion.EntityFramework
+dotnet add package ActualLab.Fusion.EntityFramework.Npgsql
+```
+
+Substitute `ActualLab.Fusion.EntityFramework.Redis` if you prefer Redis as the invalidation transport.
+
+### With authentication
+
+Add these packages to the appropriate projects when using Fusion's built-in `IAuth` service:
+
+**Server:**
+
+```bash
+dotnet add package ActualLab.Fusion.Ext.Services
+dotnet add package ActualLab.Fusion.Blazor.Authentication
+```
+
+**Client / Shared:**
+
+```bash
+dotnet add package ActualLab.Fusion.Ext.Contracts
+dotnet add package ActualLab.Fusion.Blazor.Authentication
+```
+
+## Continue reading
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Fusion and build your first real-time Blazor component step by step.
+  </Card>
+  <Card title="Distributed & RPC" icon="network-wired" href="/distributed/rpc-overview">
+    Learn how ActualLab.Rpc exposes Compute Services over the network.
+  </Card>
+  <Card title="Entity Framework" icon="database" href="/advanced/entity-framework">
+    Configure the Operations Framework for multi-host cache invalidation with EF Core.
+  </Card>
+  <Card title="Blazor components" icon="bolt" href="/blazor/components">
+    Build reactive Blazor UIs with `ComputedStateComponent<T>` and Fusion states.
+  </Card>
+</CardGroup>

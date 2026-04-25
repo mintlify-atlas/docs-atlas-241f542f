@@ -1,133 +1,128 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "Fusion: Real-time .NET apps with transparent caching"
+description: "ActualLab.Fusion adds automatic caching, dependency tracking, and real-time state sync to .NET apps — handle 1000x more requests with minimal code changes."
 ---
 
-## Setting up
+ActualLab.Fusion is a .NET framework that turns ordinary service methods into self-caching, self-invalidating, real-time data providers — with almost no changes to your existing code. Add `[ComputeMethod]` to a method, and Fusion handles caching, cache invalidation, and live UI updates automatically, all the way from the database to every connected browser and mobile client.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get Fusion running in your project in under 5 minutes with a working real-time example.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Core Concepts" icon="book" href="/concepts/compute-services">
+    Understand Compute Services, Computed&lt;T&gt;, and how automatic dependency tracking works.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Blazor Integration" icon="bolt" href="/blazor/components">
+    Build real-time Blazor UIs that update automatically when server-side data changes.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Distributed & RPC" icon="network-wired" href="/distributed/rpc-overview">
+    Scale across servers with ActualLab.Rpc — 2–7x faster than gRPC and SignalR.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Fusion?
 
-Everything you need to create world-class documentation.
+Building real-time apps traditionally means writing separate infrastructure for caching, cache invalidation, WebSocket subscriptions, reconnection logic, and client-side state management. Fusion collapses all of these into a single abstraction: the **Compute Method**.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={3}>
+  <Card title="Automatic caching" icon="database">
+    Every `[ComputeMethod]` call is memoized by arguments. Cache hits are served without any round-trips — over 300 million calls/second on a single CPU.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Zero-effort invalidation" icon="rotate">
+    Fusion tracks which computed values depend on each other. When you invalidate one, all dependents cascade automatically — including on remote clients.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Live UI updates" icon="display">
+    Blazor components inheriting `ComputedStateComponent<T>` re-render automatically when their data changes. No SignalR hubs, no event handlers.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Offline mode" icon="plane">
+    Flip a switch to enable persistent client-side caching (IndexedDB or SQLite). Your app starts and operates offline out of the box.
   </Card>
-</Columns>
+  <Card title="Single codebase" icon="code">
+    The same service code runs on Blazor Server, WebAssembly, and MAUI (iOS, Android, Windows, macOS) without modification.
+  </Card>
+  <Card title="Fastest .NET RPC" icon="gauge-high">
+    ActualLab.Rpc outperforms gRPC (7x) and SignalR (1.9x) for raw call throughput, and adds Fusion's caching on top for even greater savings.
+  </Card>
+</CardGroup>
 
-## Make your content agent ready
+## How it works
 
-Make your docs work for humans and AI agents alike.
+Fusion intercepts calls to annotated service methods and maintains a dependency graph of `Computed<T>` values — one per unique `(service, method, arguments)` combination. This works like `make` or MSBuild, but for your method call results:
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+- When a value changes, dependent results are marked stale immediately and that signal propagates to all clients
+- Recomputation happens only when a fresh result is actually requested
+- Client-side replicas of server computed values are invalidated automatically over the wire
 
-## Need inspiration?
+<Steps>
+  <Step title="Annotate your service">
+    Implement `IComputeService` and mark methods with `[ComputeMethod]`. The method must be `virtual` and `async`.
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+    ```csharp
+    public class UserService(IServiceProvider services) : DbServiceBase<AppDbContext>(services), IComputeService
+    {
+        [ComputeMethod]
+        public virtual async Task<User?> GetUser(long id, CancellationToken ct = default)
+        {
+            await using var db = await DbHub.CreateDbContext(ct);
+            return await db.Users.FindAsync([id], ct);
+        }
+
+        public async Task UpdateUser(long id, User update, CancellationToken ct = default)
+        {
+            await using var db = await DbHub.CreateDbContext(readWrite: true, ct);
+            // ... save changes ...
+            using (Invalidation.Begin())
+                _ = GetUser(id, default); // Invalidate the cached result for this id
+        }
+    }
+    ```
+  </Step>
+  <Step title="Register with DI">
+    Register your service through Fusion's builder — similar to `AddSingleton` but with interceptor support.
+
+    ```csharp
+    var fusion = services.AddFusion();
+    fusion.AddService<UserService>();
+    ```
+  </Step>
+  <Step title="Use in Blazor">
+    Inherit from `ComputedStateComponent<T>`. Fusion calls your `ComputeState` method, tracks its dependencies, and re-renders your component whenever anything it depends on changes.
+
+    ```razor
+    @inherits ComputedStateComponent<User?>
+    @inject IUserService UserService
+
+    <h1>@State.Value?.Name</h1>
+
+    @code {
+        [Parameter] public long UserId { get; set; }
+
+        protected override Task<User?> ComputeState(CancellationToken ct)
+            => UserService.GetUser(UserId, ct);
+    }
+    ```
+  </Step>
+</Steps>
+
+## Explore the docs
+
+<CardGroup cols={2}>
+  <Card title="NuGet packages" icon="box" href="/packages">
+    Find the right package for your scenario — server, Blazor, EF Core, Redis, and more.
+  </Card>
+  <Card title="Distributed services" icon="server" href="/distributed/rpc-overview">
+    Expose Compute Services over ActualLab.Rpc and build distributed real-time systems.
+  </Card>
+  <Card title="Operations Framework" icon="arrows-spin" href="/distributed/operations-framework">
+    Multi-host cache invalidation and reliable command processing for distributed deployments.
+  </Card>
+  <Card title="TypeScript client" icon="js" href="/advanced/typescript-client">
+    Consume Fusion Compute Services from React and other JavaScript/TypeScript UIs.
+  </Card>
+  <Card title="Performance benchmarks" icon="chart-bar" href="/advanced/performance">
+    Detailed benchmark results comparing Fusion against standard approaches.
+  </Card>
+  <Card title="API reference" icon="brackets-curly" href="/reference/fusion">
+    Complete reference for all public types across every Fusion package.
+  </Card>
+</CardGroup>

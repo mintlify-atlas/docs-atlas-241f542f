@@ -1,0 +1,436 @@
+---
+title: "TypeScript and React client for Fusion services"
+description: "How to use @actuallab/fusion and @actuallab/rpc npm packages to consume Fusion Compute Services from TypeScript/React UIs with real-time invalidation."
+---
+
+The TypeScript port brings Fusion's real-time, invalidation-driven UI model to JavaScript and
+TypeScript frontends. It lets a React (or plain TS) app consume `.NET` Compute Services over
+WebSocket, cache results locally, and automatically re-render when the server signals changes —
+the same way Fusion + Blazor works server-side, but for the browser.
+
+The port is intentionally **lightweight**: server-side-only features like CommandR, Operations
+Framework, Entity Framework extensions, and Authentication remain on the `.NET` server where they
+belong. The TypeScript packages focus entirely on the client-side story.
+
+## npm packages
+
+| Package | Description | .NET counterpart |
+|---------|-------------|------------------|
+| `@actuallab/core` | Core primitives: `Result<T>`, `AsyncContext`, `AsyncLock`, `PromiseSource`, events | `ActualLab.Core` |
+| `@actuallab/fusion` | `Computed<T>`, `@computeMethod`, `ComputedState`, `MutableState`, `UIActionTracker` | `ActualLab.Fusion` |
+| `@actuallab/rpc` | `RpcHub`, `RpcClientPeer`, `RpcStream`, decorators, WebSocket transport | `ActualLab.Rpc` |
+| `@actuallab/fusion-rpc` | `FusionHub` — compute-aware RPC with automatic invalidation propagation | `ActualLab.Fusion` (client part) |
+| `@actuallab/fusion-react` | React hooks: `useComputedState`, `useMutableState` | `ActualLab.Fusion.Blazor` |
+
+All packages are ESM-first (with CJS fallback), MIT-licensed, built with `tsup`, and tested with `vitest`.
+
+## Installation
+
+<Tabs>
+  <Tab title="npm">
+    ```bash
+    npm install @actuallab/core @actuallab/fusion @actuallab/rpc @actuallab/fusion-rpc @actuallab/fusion-react
+    ```
+  </Tab>
+  <Tab title="yarn">
+    ```bash
+    yarn add @actuallab/core @actuallab/fusion @actuallab/rpc @actuallab/fusion-rpc @actuallab/fusion-react
+    ```
+  </Tab>
+  <Tab title="pnpm">
+    ```bash
+    pnpm add @actuallab/core @actuallab/fusion @actuallab/rpc @actuallab/fusion-rpc @actuallab/fusion-react
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+`@actuallab/fusion-react` requires React 19 or later as a peer dependency.
+</Note>
+
+## Architecture overview
+
+The typical setup mirrors Fusion + Blazor, with React on the client side:
+
+```
+┌─────────────────────────────┐     WebSocket      ┌────────────────────────────┐
+│  TypeScript Client (React)  │ <=================> │  .NET Server (Fusion)      │
+│                             │   ActualLab.Rpc     │                            │
+│  FusionHub + RpcClientPeer  │                     │  Compute Services          │
+│  Compute Service Clients    │  ← invalidation ─── │  Computed<T> cache         │
+│  @computeMethod local cache │                     │  ActualLab.Rpc server      │
+│  useComputedState (React)   │                     │                            │
+└─────────────────────────────┘                     └────────────────────────────┘
+```
+
+1. `FusionHub` manages the RPC connection and creates typed client proxies.
+2. Client proxies route calls through `ComputeFunction` for local caching and dependency tracking.
+3. When the server invalidates a `Computed<T>`, it sends a `$sys-c.Invalidate` message.
+4. The client invalidates its local replica, cascading to dependent `ComputedState` instances.
+5. React re-renders via `useComputedState`.
+
+## Core concepts in TypeScript
+
+### Computed&lt;T&gt; and @computeMethod
+
+`Computed<T>` is the fundamental building block — a cached computation result with dependency tracking:
+
+```typescript
+import { Computed, computeMethod } from "@actuallab/fusion";
+
+class CounterService {
+  private _counters = new Map<string, number>();
+
+  @computeMethod
+  async get(key: string): Promise<number> {
+    return this._counters.get(key) ?? 0;
+  }
+
+  @computeMethod
+  async sum(key1: string, key2: string): Promise<number> {
+    // sum() automatically depends on get(key1) and get(key2)
+    return await this.get(key1) + await this.get(key2);
+  }
+
+  increment(key: string): void {
+    this._counters.set(key, (this._counters.get(key) ?? 0) + 1);
+    // Invalidate — cascades to sum() and any other dependants
+    (this.get as any).invalidate(key);
+  }
+}
+```
+
+In `.NET`, you use `[ComputeMethod]` + `virtual` and invalidate via `Invalidation.Begin()` blocks.
+In TypeScript, `@computeMethod` is the decorator equivalent, and each bound method gets an
+`.invalidate(...args)` function for targeted invalidation.
+
+### ComputedState&lt;T&gt;
+
+`ComputedState<T>` is an auto-updating reactive container that re-computes when its dependencies
+are invalidated:
+
+```typescript
+import { ComputedState, FixedDelayer } from "@actuallab/fusion";
+
+const state = new ComputedState(
+  async () => {
+    const count = await counterService.get("a");
+    return `Count: ${count}`;
+  },
+  {
+    initialValue: "loading...",
+    updateDelayer: FixedDelayer.get(500),  // 500ms delay after invalidation
+  },
+);
+
+await state.whenFirstTimeUpdated();
+console.log(state.value);  // "Count: 0"
+
+// Dispose when done — otherwise the update loop runs indefinitely
+state.dispose();
+```
+
+### MutableState&lt;T&gt;
+
+`MutableState<T>` is a manually-settable reactive value that participates in the dependency graph:
+
+```typescript
+import { MutableState } from "@actuallab/fusion";
+
+const state = new MutableState(0);
+state.set(42);
+state.value;           // 42
+state.lastNonErrorValue; // preserved even when an error is set
+```
+
+### AsyncContext — why it matters
+
+JavaScript is single-threaded but runs async operations on the event loop. Unlike .NET's
+`ExecutionContext` that automatically flows through `await` boundaries, JavaScript has no
+built-in async context propagation.
+
+Fusion's `@computeMethod` decorator needs to track which `Computed<T>` is currently being
+computed, so it uses `AsyncContext.current`. This works for synchronous code, but across `await`
+boundaries the context can be lost. When calling compute methods from within other compute methods
+across `await` points, pass `AsyncContext` explicitly as the last argument:
+
+```typescript
+class Todos {
+  @computeMethod
+  async list(count: number, ctx?: AsyncContext): Promise<TodoItem[]> {
+    ctx ??= AsyncContext.current;
+    const ids = await this.api.ListIds("~", count, ctx);
+    const items: TodoItem[] = [];
+    for (const id of ids) {
+      const item = await this.api.Get("~", id, ctx);
+      if (item) items.push(item);
+    }
+    return items;
+  }
+}
+```
+
+<Tip>
+`AsyncContext` is only needed when you call compute methods across `await` boundaries
+inside other compute methods. Calling from React hooks or non-compute code requires no
+special handling.
+</Tip>
+
+## Setting up the RPC connection
+
+<Steps>
+  <Step title="Define your service">
+    The service definition must match the `.NET` interface name exactly:
+
+    ```typescript
+    import { defineComputeService } from "@actuallab/fusion-rpc";
+
+    const TodoApiDef = defineComputeService("ITodoApi", {
+      // Compute methods — results are cached and invalidated automatically
+      Get:        { args: ["", ""] },     // (session, id) → TodoItem
+      ListIds:    { args: ["", 0] },      // (session, count) → string[]
+      GetSummary: { args: [""] },         // (session) → TodoSummary
+
+      // Commands — opt out of compute caching
+      AddOrUpdate: { args: [{}], callTypeId: 0 },
+      Remove:      { args: [{}], callTypeId: 0 },
+    });
+    ```
+
+    The `args` array values are only used to determine argument count. The `callTypeId: 0`
+    marks a method as a regular (non-compute) RPC call.
+  </Step>
+
+  <Step title="Create FusionHub and peer">
+    ```typescript
+    import { FusionHub } from "@actuallab/fusion-rpc";
+    import { RpcClientPeer } from "@actuallab/rpc";
+
+    const hub = new FusionHub();
+    const wsUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/rpc/ws`;
+    const peer = new RpcClientPeer(hub, wsUrl);
+    hub.addPeer(peer);
+    ```
+
+    `RpcClientPeer` starts the WebSocket connection and automatic reconnect loop immediately.
+    Pass `false` as the third argument if you need to configure options before starting.
+  </Step>
+
+  <Step title="Create typed client proxies">
+    ```typescript
+    const api = hub.addClient<ITodoApi>(peer, TodoApiDef);
+    ```
+
+    The `api` object is a typed proxy. Compute method calls are cached locally and invalidated
+    when the server signals changes. Non-compute calls (those with `callTypeId: 0`) are plain RPC.
+  </Step>
+
+  <Step title="Use the client">
+    ```typescript
+    // Compute method — result is cached and invalidated automatically
+    const ids = await api.ListIds("~", 10);
+
+    // Command — plain RPC, no caching
+    await api.AddOrUpdate({ session: "~", item: newTodo });
+    ```
+  </Step>
+</Steps>
+
+## React integration with useComputedState
+
+`useComputedState` is the primary hook for real-time data in React. It creates a `ComputedState<T>`,
+subscribes to its updates, and triggers re-renders automatically:
+
+```typescript
+import { useComputedState } from "@actuallab/fusion-react";
+
+function TodoList({ api }: { api: ITodoApi }) {
+  const { value, error, isInitial } = useComputedState(
+    () => api.ListIds("~", 10),
+    [api],
+  );
+
+  if (isInitial) return <p>Loading...</p>;
+  if (error) return <p>Error: {String(error)}</p>;
+
+  return (
+    <ul>
+      {value?.map(id => <li key={id}>{id}</li>)}
+    </ul>
+  );
+}
+```
+
+The hook signature:
+
+```typescript
+function useComputedState<T>(
+  computer: () => T | Promise<T>,  // runs inside ComputeContext for dependency tracking
+  deps: readonly unknown[],         // React-style deps — state is recreated on change
+  options?: {
+    initialValue?: T;
+    updateDelayer?: UpdateDelayer;  // default: ~16ms (one frame)
+  },
+): { value: T | undefined; error: unknown; isInitial: boolean; state: ComputedState<T> }
+```
+
+The hook mounts a `ComputedState`, subscribes to updates, and disposes it on unmount. No cleanup
+code needed in the component.
+
+### Controlling update delay
+
+```typescript
+import { FixedDelayer, UIUpdateDelayer } from "@actuallab/fusion";
+
+// Recompute 500ms after invalidation
+const { value } = useComputedState(
+  () => api.GetSummary("~"),
+  [api],
+  { updateDelayer: FixedDelayer.get(500) },
+);
+
+// 500ms delay normally, but immediate during uiActions.run() (optimistic UI)
+const { value } = useComputedState(
+  () => api.GetSummary("~"),
+  [api],
+  { updateDelayer: new UIUpdateDelayer(500) },
+);
+```
+
+### useMutableState for reactive inputs
+
+```typescript
+import { useMutableState } from "@actuallab/fusion-react";
+
+function SearchResults({ api }: { api: ISearchApi }) {
+  const [query, setQuery, queryState] = useMutableState("");
+
+  const { value: results } = useComputedState(
+    () => {
+      const q = queryState.use();  // registers queryState as a dependency
+      return q ? api.Search(q) : [];
+    },
+    [api, queryState],
+  );
+
+  return (
+    <>
+      <input value={query} onChange={e => setQuery(e.target.value)} />
+      <ul>{results?.map(r => <li key={r.id}>{r.title}</li>)}</ul>
+    </>
+  );
+}
+```
+
+## RpcStream&lt;T&gt; for streaming
+
+When a `.NET` method returns `RpcStream<T>` or `IAsyncEnumerable<T>`, the TypeScript client
+receives an `AsyncIterable<T>` that you consume with `for await...of`:
+
+```typescript
+// Define a streaming method
+const ServiceDef = defineRpcService("ICounterService", {
+  Counter: { args: [], returns: RpcType.stream },
+});
+
+// Consume the stream
+const stream = await client.Counter();
+for await (const item of stream) {
+  console.log(item);  // 0, 1, 2, ...
+  if (item > 10) break;  // sends AckEnd to the server
+}
+```
+
+Streams support built-in ack-based backpressure, automatic resumption after reconnects, and
+nested stream references (stream fields inside returned objects are resolved automatically).
+
+## Connection status UI
+
+The `RpcPeerStateMonitor` from `@actuallab/rpc` pairs naturally with React for connection
+status banners:
+
+```tsx
+import { RpcPeerStateMonitor, RpcPeerStateKind } from "@actuallab/rpc";
+
+function ConnectionBanner({ monitor }: { monitor: RpcPeerStateMonitor }) {
+  const [state, setState] = React.useState(() => monitor.state);
+
+  React.useEffect(() => {
+    const handler = (s: RpcPeerState) => setState(s);
+    monitor.stateChanged.add(handler);
+    setState(monitor.state);
+    return () => monitor.stateChanged.remove(handler);
+  }, [monitor]);
+
+  if (state.kind === RpcPeerStateKind.Connected
+    || state.kind === RpcPeerStateKind.JustConnected)
+    return null;
+
+  const reconnectsIn = state.reconnectsIn > 0
+    ? Math.ceil(state.reconnectsIn / 1000) : 0;
+
+  return (
+    <div className="alert alert-warning">
+      {reconnectsIn > 0
+        ? `Disconnected. Reconnecting in ${reconnectsIn}s.`
+        : "Reconnecting..."}
+      {reconnectsIn > 0 && (
+        <button onClick={() => monitor.peer.hub.reconnectDelayer.cancelDelays()}>
+          Reconnect now
+        </button>
+      )}
+    </div>
+  );
+}
+```
+
+The monitor has `JustConnected` and `JustDisconnected` grace-period states so transient network
+blips don't cause a UI flash.
+
+## Key differences from .NET
+
+| Aspect | .NET | TypeScript |
+|--------|------|------------|
+| Dependency injection | `services.AddFusion()` + DI container | Explicit construction: `new FusionHub()`, `hub.addClient(...)` |
+| Compute method marker | `[ComputeMethod]` attribute + `virtual` | `@computeMethod` decorator |
+| Invalidation | `Invalidation.Begin()` block | `boundMethod.invalidate(...args)` |
+| Async context propagation | Automatic via `ExecutionContext` | Manual via `AsyncContext` parameter |
+| Serialization | MemoryPack / MessagePack / System.Text.Json | JSON only (`json5np` format, no polymorphism) |
+| UI integration | `ComputedStateComponent<T>` (Blazor) | `useComputedState` hook (React) |
+| Streaming | `RpcStream<T>` + `IAsyncEnumerable<T>` | `RpcStream<T>` + `AsyncIterable<T>` |
+| Fire-and-forget | `Task<RpcNoWait>` return type | `{ returns: RpcType.noWait }` in service definition |
+
+## What is NOT included
+
+<Warning>
+The following features are server-side only and are **not** part of the TypeScript packages:
+
+- **CommandR** — command pipeline, command handlers, and behaviors
+- **Operations Framework** — transactional operation logging and cross-host invalidation
+- **Entity Framework extensions** — `DbHub`, sharding, entity resolvers
+- **Authentication** — session management, `IAuth`, role-based authorization
+
+These features run on the `.NET` server. TypeScript clients interact with them via standard
+compute service method calls and RPC commands.
+</Warning>
+
+## Sample app
+
+The [TodoApp TypeScript UI](https://github.com/ActualLab/Fusion.Samples/tree/master/src/TodoApp)
+demonstrates a complete React + Fusion setup including:
+
+- Compute service client definition with `defineComputeService`
+- Client-side `@computeMethod` that composes server API calls
+- `useComputedState` for real-time React rendering
+- `UIActionTracker` for optimistic UI updates during mutations
+- `RpcPeerStateMonitor` for connection status display
+- Automatic reconnection with exponential backoff (1s → 60s)
+
+<CardGroup cols={2}>
+  <Card title="RPC overview" icon="network-wired" href="/distributed/rpc-overview">
+    Understand the ActualLab.Rpc protocol that the TypeScript packages communicate over.
+  </Card>
+  <Card title="Compute service clients" icon="plug" href="/distributed/compute-service-clients">
+    Learn how the .NET side creates compute service clients — the server-side counterpart.
+  </Card>
+</CardGroup>

@@ -1,0 +1,206 @@
+---
+title: "Compute Services and Compute Methods explained"
+description: "How IComputeService and [ComputeMethod] turn ordinary .NET methods into cached, dependency-tracked data providers with automatic cascading invalidation."
+---
+
+Compute Services are the backbone of Fusion's real-time capabilities. They look like ordinary .NET services — you register them in DI, inject them as dependencies, and call their methods — but behind the scenes every annotated method automatically caches its result, tracks dependencies on other compute methods, and propagates invalidations when underlying data changes. You get an always-fresh, incrementally-updated view of your data without writing a single line of cache management code.
+
+## What is a Compute Service?
+
+A Compute Service is any class that implements the `IComputeService` tagging interface. This marker tells Fusion's proxy infrastructure to intercept method calls on the service and apply caching and dependency-tracking behaviour.
+
+```csharp
+public class CounterService : IComputeService
+{
+    // ...
+}
+```
+
+`IComputeService` has no members — it is a pure tagging interface. What matters is that Fusion generates a dynamic proxy for the class at DI registration time. All calls to `[ComputeMethod]`-annotated methods on the proxy pass through Fusion's compute pipeline before reaching your code.
+
+<Note>
+You never construct a Compute Service directly with `new`. Always resolve it through the DI container so that Fusion's proxy is used. Calling `new CounterService()` bypasses all caching.
+</Note>
+
+## The `[ComputeMethod]` attribute
+
+Applying `[ComputeMethod]` to a method transforms it into a **compute method**. When a compute method is called, Fusion checks whether a cached `Computed<T>` for that exact `(service, method, arguments)` combination already exists and is still consistent. If it is, the cached result is returned immediately without executing the method body. If not, the method runs, and its result is stored in a new `Computed<T>` for future calls.
+
+### Requirements
+
+A compute method must satisfy three rules:
+
+| Rule | Why |
+|------|-----|
+| Must be `virtual` | Fusion generates a subclass proxy that overrides the method |
+| Must return `Task<T>` or `ValueTask<T>` | Fusion's pipeline is async; synchronous returns are not supported |
+| Arguments must be equality-comparable | Arguments form the cache key, so Fusion compares them with `Equals` |
+
+For distributed scenarios where compute method results flow across the network, arguments must also be serializable by the configured serializer (MessagePack or System.Text.Json by default).
+
+<Warning>
+Forgetting `virtual` is the single most common mistake when writing compute methods. Fusion will throw a clear exception at startup if it detects a `[ComputeMethod]` on a non-virtual method.
+</Warning>
+
+## Real code example: `CounterService`
+
+The following service is the canonical Fusion example. It demonstrates all the core behaviours in one place:
+
+```csharp
+public class CounterService : IComputeService // Tagging interface
+{
+    private readonly ConcurrentDictionary<string, int> _counters = new();
+
+    [ComputeMethod] // Marks this as a compute method
+    public virtual async Task<int> Get(string key) // Must be virtual & async
+    {
+        var value = _counters.GetValueOrDefault(key, 0);
+        Console.WriteLine($"Get({key}) = {value}");
+        return value;
+    }
+
+    [ComputeMethod] // Also a compute method — calls Get() internally
+    public virtual async Task<int> Sum(string key1, string key2)
+    {
+        var value1 = await Get(key1);
+        var value2 = await Get(key2);
+        var sum = value1 + value2;
+        Console.WriteLine($"Sum({key1}, {key2}) = {sum}");
+        return sum;
+    }
+
+    // Regular method — no special requirements
+    public void Increment(string key)
+    {
+        Console.WriteLine($"Increment({key})");
+        _counters.AddOrUpdate(key, _ => 1, (_, v) => v + 1);
+        using (Invalidation.Begin()) {
+            _ = Get(key); // Invalidate cached result for Get(key)
+        }
+    }
+}
+```
+
+`Get` and `Sum` are compute methods. `Increment` is a plain method that mutates state and then explicitly invalidates the affected cached result.
+
+## Automatic caching
+
+Once a compute method has been called with a particular set of arguments, the result is cached. Subsequent calls with the same arguments return immediately from cache without re-executing the method body:
+
+```csharp
+await counters.Get("a"); // Prints: Get(a) = 0
+await counters.Get("a"); // Prints nothing — cache hit, result is 0
+```
+
+The cache key is the tuple `(service instance, method, arguments)`. Fusion uses strong typing throughout — there are no string keys, no magic, and no risk of key collisions between different methods or services.
+
+## Dependency tracking
+
+When one compute method calls another, Fusion automatically records the dependency. In the example above, calling `Sum("a", "b")` causes `Get("a")` and `Get("b")` to be called internally. Fusion records that the computed result for `Sum("a","b")` depends on the computed results for `Get("a")` and `Get("b")`:
+
+```csharp
+await counters.Sum("a", "b");
+// Prints: Get(b) = 0, Sum(a, b) = 0
+// Get(a) was already cached, so it didn't print
+
+await counters.Sum("a", "b"); // Prints nothing — cache hit
+await counters.Get("b");      // Prints nothing — also cached
+```
+
+This dependency graph is maintained automatically as a Directed Acyclic Graph (DAG). Invalidating `Get("a")` will cascade and also invalidate every `Computed<T>` that directly or indirectly depends on it — including `Sum("a","b")`:
+
+```csharp
+counters.Increment("a"); // Invalidates Get(a), which cascades to Sum(a,b)
+
+await counters.Sum("a", "b"); // Recomputes: Get(a) = 1, Sum(a, b) = 1
+await counters.Sum("a", "b"); // Prints nothing — cached again
+```
+
+<Tip>
+Dependency tracking only works when a compute method is called through the Fusion proxy. If you call a compute method directly via `this.Get(key)` instead of resolving the service from DI and calling it on the proxy, the call bypasses the proxy and no dependency is recorded.
+</Tip>
+
+## Rules and constraints
+
+<AccordionGroup>
+  <Accordion title="Methods must be virtual and async">
+    Fusion generates a proxy subclass that overrides compute methods. Non-virtual methods cannot be overridden. Synchronous methods are not supported because the compute pipeline is inherently async.
+  </Accordion>
+  <Accordion title="Arguments must support equality comparison">
+    Arguments form the cache key. Fusion compares them using `Equals`. For value types this is free; for reference types, ensure `Equals`/`GetHashCode` are implemented correctly (or use records, which get this for free).
+  </Accordion>
+  <Accordion title="Arguments must be serializable in distributed scenarios">
+    When a compute service is exposed as a Fusion RPC service (accessed by a `ComputeServiceClient`), arguments and return values must be serializable. Use primitives, records, or types annotated for your serializer.
+  </Accordion>
+  <Accordion title="Do not use ref/out parameters">
+    Compute methods must be pure functions from the perspective of their return value. `ref` and `out` parameters bypass the compute pipeline and are not supported.
+  </Accordion>
+</AccordionGroup>
+
+## Registration with DI
+
+Register a Compute Service via `AddFusion().AddComputeService<T>()`:
+
+```csharp
+var services = new ServiceCollection();
+
+var fusion = services.AddFusion();
+fusion.AddComputeService<CounterService>();
+
+var sp = services.BuildServiceProvider();
+
+// Resolve the proxied service — always use DI, never `new`
+var counters = sp.GetRequiredService<CounterService>();
+```
+
+`AddComputeService` registers the service as a singleton and tells Fusion to generate a dynamic proxy for it. The proxy is what intercepts method calls and applies caching logic.
+
+You can also use the fluent pattern:
+
+```csharp
+services.AddFusion(fusion => {
+    fusion.AddComputeService<CounterService>();
+    fusion.AddComputeService<AnotherService>();
+});
+```
+
+<Tip>
+Not every method on a service needs to be a compute method. Regular methods — like `Increment` in the example — are perfectly fine. Use `[ComputeMethod]` only on methods whose results should be cached and tracked. Avoid it on methods that have important side effects every time they run, that call non-deterministic sources like `DateTime.UtcNow` without wanting auto-caching, or that must always hit the database unconditionally.
+</Tip>
+
+## What happens at the call site
+
+From the caller's perspective, a compute method call looks identical to any other async method call:
+
+```csharp
+int value = await counters.Get("a");
+```
+
+Fusion's proxy intercepts this call, checks the `ComputedRegistry` for an existing consistent `Computed<int>` for `Get("a")`, and either returns the cached value or runs the method body. The caller receives the same `int` either way.
+
+If you need access to the underlying `Computed<T>` — to observe invalidation, for example — use `Computed.Capture`:
+
+```csharp
+var computed = await Computed.Capture(() => counters.Get("a"));
+Console.WriteLine(computed.IsConsistent()); // True
+Console.WriteLine(computed.Value);          // 0
+```
+
+See [Computed&lt;T&gt;: the unit of cached computation](/concepts/computed-values) for a full guide to working with `Computed<T>` directly.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Computed&lt;T&gt; values" href="/concepts/computed-values">
+    Understand what Computed&lt;T&gt; instances are, how to capture them, and how to react to invalidation.
+  </Card>
+  <Card title="States and invalidation" href="/concepts/states-and-invalidation">
+    Learn how IState&lt;T&gt;, ComputedState&lt;T&gt;, and MutableState&lt;T&gt; bridge computed values to reactive UIs.
+  </Card>
+  <Card title="Compute Service Clients" href="/distributed/compute-service-clients">
+    Expose Compute Services over the network and get real-time updates on the client.
+  </Card>
+  <Card title="Entity Framework integration" href="/advanced/entity-framework">
+    Integrate Fusion with EF Core for database-backed compute services.
+  </Card>
+</CardGroup>

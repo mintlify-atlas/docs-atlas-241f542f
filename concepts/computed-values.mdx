@@ -1,0 +1,306 @@
+---
+title: "Computed<T>: the unit of cached computation"
+description: What Computed<T> instances are, how they track consistency, invalidation, and how to use Computed.Capture to observe values programmatically
+---
+
+A `Computed<T>` is the atomic unit of Fusion's caching system. Every time a compute method is called, Fusion either creates a new `Computed<T>` instance bound to that specific `(service, method, arguments)` call and stores it in the global `ComputedRegistry`, or retrieves the matching instance that already exists. From that point on, the `Computed<T>` is the single source of truth for the result of that call — it holds the cached value or error, knows which other `Computed<T>` instances it depends on, and can notify dependants the moment it becomes stale.
+
+## What is `Computed<T>`?
+
+A `Computed<T>` is an **immutable, cached result of one specific computation**. Once a compute method finishes running, the resulting `Computed<T>` becomes immutable — its value never changes. What can change is its *consistency state*: it can move from `Consistent` to `Invalidated`, at which point a fresh `Computed<T>` must be obtained by calling `Update()`.
+
+Key properties exposed on every `Computed<T>`:
+
+```csharp
+// Value access
+T Value { get; }           // Throws if the computation stored an error
+T? ValueOrDefault { get; } // Returns default(T) if an error is stored
+Exception? Error { get; }  // The stored error, or null
+bool HasValue { get; }
+bool HasError { get; }
+
+// Version and identity
+ulong Version { get; }           // Monotonically increasing, unique per computation
+ComputedInput Input { get; }     // The (service, method, arguments) this was computed for
+ConsistencyState ConsistencyState { get; }
+
+// Configuration
+ComputedOptions Options { get; }
+```
+
+Deconstruction is also supported for convenient pattern matching:
+
+```csharp
+var (value, error) = computed;
+var (value, error, version) = computed;
+```
+
+## Lifecycle: Created → Consistent → Invalidated
+
+Every `Computed<T>` passes through three states:
+
+<Steps>
+  <Step title="Computing">
+    The compute method is executing. The `Computed<T>` is mutable during this phase — Fusion is writing the result into it. You can observe a computing instance from within a compute method via `Computed.Current`.
+  </Step>
+  <Step title="Consistent">
+    The computation finished successfully. The value is sealed and will never change. This is the state in which cache hits occur — any call with matching arguments returns this instance directly.
+  </Step>
+  <Step title="Invalidated">
+    The value is stale. This happens when `Invalidate()` is called directly, or when one of the `Computed<T>` instances this one depends on is invalidated (cascading). An invalidated instance is not removed from memory immediately — you can still read its `Value` — but it is removed from the `ComputedRegistry` and will not be returned as a cache hit.
+  </Step>
+</Steps>
+
+You can check the current state via extension methods:
+
+```csharp
+computed.IsConsistent()             // true if Consistent
+computed.IsInvalidated()            // true if Invalidated
+computed.IsComputing()              // true if Computing
+computed.IsConsistentOrComputing()  // true if not Invalidated
+```
+
+At any given time there is at most one `Consistent` instance for a given `(service, method, arguments)` tuple. Older `Invalidated` instances may still be referenced by your code, but they will never become consistent again — call `Update()` to get the fresh version.
+
+## Consistency model
+
+"Consistent" means the value was computed from an unbroken chain of consistent inputs. If any input — any `Computed<T>` that was read during the computation — subsequently becomes invalidated, the dependent `Computed<T>` is immediately invalidated as well. Fusion propagates invalidation eagerly through the dependency DAG, so a consistent `Computed<T>` is always truly up to date: it reflects the state of its inputs at the time of the last computation.
+
+<Note>
+Fusion's consistency model is optimistic and pull-based. Invalidation propagates eagerly (push), but recomputation is lazy (pull) — a stale value is not recomputed until something asks for it. `ComputedState<T>` adds an automatic recomputation loop on top of this model.
+</Note>
+
+## `Computed.Capture()` — getting a `Computed<T>` instance
+
+Normally, calling a compute method returns only the result `T`. To get the underlying `Computed<T>`, use `Computed.Capture`:
+
+```csharp
+var computedForGetA = await Computed.Capture(() => counters.Get("a"));
+Console.WriteLine(computedForGetA.IsConsistent()); // True
+Console.WriteLine(computedForGetA.Value);          // Current value
+
+var computedForSumAB = await Computed.Capture(() => counters.Sum("a", "b"));
+Console.WriteLine(computedForSumAB.IsConsistent()); // True
+Console.WriteLine(computedForSumAB.Value);          // Current sum
+```
+
+`Computed.Capture` executes the compute method call exactly as normal, but also captures and returns the `Computed<T>` that was produced or retrieved from cache.
+
+There is also `Computed.TryCapture` for cases where capture may fail:
+
+```csharp
+var computed = await Computed.TryCapture(() => service.GetData());
+// Returns null if capture fails (rare in practice)
+```
+
+And `Computed.GetExisting` to retrieve a cached instance without triggering computation:
+
+```csharp
+var existing = Computed.GetExisting(() => counters.Get("a"));
+// Returns null if not cached — never computes
+```
+
+## `WhenInvalidated()` — awaiting invalidation
+
+Once you hold a `Computed<T>`, you can await the moment it becomes invalidated:
+
+```csharp
+// Subscribe to the invalidation event
+computedForSumAB.Invalidated += _ => Console.WriteLine("Sum(a, b) was invalidated");
+
+// Or await it as a Task
+await computedForSumAB.WhenInvalidated();
+Console.WriteLine("Now stale — time to update");
+```
+
+`WhenInvalidated()` returns a `Task` that completes as soon as the instance transitions to `Invalidated`. If the instance is already invalidated when you call it, the task completes immediately.
+
+## `Update()` — getting the fresh version
+
+After a `Computed<T>` is invalidated, call `Update()` to get the current consistent version:
+
+```csharp
+// Manually invalidate
+computedForGetA.Invalidate();
+Console.WriteLine(computedForGetA.IsConsistent());  // False
+
+// Get the fresh version (recomputes if necessary)
+var newComputedForSumAB = await computedForSumAB.Update();
+Console.WriteLine(newComputedForSumAB.IsConsistent()); // True
+Console.WriteLine(newComputedForSumAB.Value);          // Fresh value
+```
+
+`Update()` returns the *current consistent* `Computed<T>` for the same input:
+
+- If the original is still consistent, it returns **the same instance**.
+- If the original is invalidated, it triggers recomputation (if not already in progress) and returns a **new instance** once complete.
+
+```csharp
+// These are different instances (original was invalidated)
+Console.WriteLine(computedForSumAB == newComputedForSumAB); // False
+
+// Calling Update() on an already-consistent computed returns the same object
+Console.WriteLine(newComputedForSumAB == await newComputedForSumAB.Update()); // True
+```
+
+Importantly, the old invalidated instance is still readable — it is almost immutable:
+
+```csharp
+Console.WriteLine(computedForSumAB.IsConsistent()); // False
+Console.WriteLine(computedForSumAB.Value);          // Still the old value — no exception
+```
+
+## The "wait for invalidation and recompute" pattern
+
+The most fundamental reactive pattern in Fusion is a loop that waits for invalidation, then recomputes:
+
+```csharp
+var computed = await Computed.Capture(() => counters.Sum("a", "b"));
+Console.WriteLine($"Initial value: {computed.Value}");
+
+for (var i = 0; i < 5; i++) {
+    await computed.WhenInvalidated();   // Wait until stale
+    computed = await computed.Update(); // Get fresh version
+    Console.WriteLine($"Updated value: {computed.Value}");
+}
+```
+
+This is exactly the pattern that `ComputedState<T>` wraps for you, with an added configurable delay between invalidation and recomputation. See [States, invalidation, and the update lifecycle](/concepts/states-and-invalidation) for details.
+
+## `When()` and `Changes()` — higher-level reactive APIs
+
+### `When(predicate)`
+
+Wait until the computed value satisfies a predicate:
+
+```csharp
+// Wait until the counter reaches 10
+var computed = await Computed.Capture(() => counters.Get("a"));
+computed = await computed.When(x => x >= 10);
+Console.WriteLine($"Counter is now: {computed.Value}"); // >= 10
+```
+
+`When` returns a `Task<Computed<T>>` that resolves with the first consistent instance whose value matches the predicate.
+
+### `Changes()`
+
+Observe a stream of updated `Computed<T>` values as an `IAsyncEnumerable`:
+
+```csharp
+var computed = await Computed.Capture(() => counters.Sum("a", "b"));
+IAsyncEnumerable<Computed<int>> changes = computed.Changes();
+
+await foreach (var (value, error) in changes) // Deconstruction supported
+{
+    Console.WriteLine($"Value = {value}, Error = {error}");
+}
+```
+
+`Changes()` yields the current value first, then a new instance every time the value changes. It runs until the `CancellationToken` is cancelled. You can optionally pass a custom `IUpdateDelayer` to throttle how quickly it reacts:
+
+```csharp
+await foreach (var c in computed.Changes(FixedDelayer.Get(0.5), ct))
+{
+    // At most one update every 500ms
+}
+```
+
+## `ComputedOptions` — configuring cache behaviour
+
+Fine-tune how a compute method's results are cached by passing options to `[ComputeMethod]`:
+
+```csharp
+// Keep in cache for at least 60 seconds (even if no one holds a reference)
+[ComputeMethod(MinCacheDuration = 60)]
+public virtual async Task<User> GetUser(string id) { ... }
+
+// Auto-refresh every 30 seconds (useful for time-based data)
+[ComputeMethod(AutoInvalidationDelay = 30)]
+public virtual async Task<DateTime> GetServerTime() { ... }
+
+// Retry transient failures after 5 seconds
+[ComputeMethod(TransientErrorInvalidationDelay = 5)]
+public virtual async Task<Data> FetchFromExternalApi() { ... }
+
+// Debounce rapid invalidations — coalesce within 500ms
+[ComputeMethod(InvalidationDelay = 0.5)]
+public virtual async Task<Summary> GetAggregatedSummary() { ... }
+
+// Only invalidate dependants when the value actually changes
+[ComputeMethod(ConsolidationDelay = 0)]
+public virtual async Task<int> GetUnreadCount(string userId) { ... }
+```
+
+All duration values are in **seconds** as `double`. Use `double.PositiveInfinity` to mean "never" and omit a property (or set it to `double.NaN`) to use the global default.
+
+You can change global defaults at startup:
+
+```csharp
+ComputedOptions.Default = ComputedOptions.Default with {
+    MinCacheDuration = TimeSpan.FromSeconds(30),
+};
+```
+
+| Option | Server default | Purpose |
+|--------|---------------|---------|
+| `MinCacheDuration` | 0 | Minimum time to keep in RAM with a strong reference |
+| `AutoInvalidationDelay` | ∞ | Automatically self-invalidate after this duration |
+| `TransientErrorInvalidationDelay` | 1 s | Retry delay when computation throws a transient exception |
+| `InvalidationDelay` | 0 | Debounce delay before propagating invalidation |
+| `ConsolidationDelay` | -1 (off) | Suppress invalidation cascades when value doesn't change |
+
+## Invalidation source tracking
+
+When debugging unexpected invalidations, enable `WholeChain` tracking to walk the full invalidation chain:
+
+```csharp
+// At startup
+Invalidation.TrackingMode = InvalidationTrackingMode.WholeChain;
+
+// Later, when inspecting a stale computed
+if (computed.IsInvalidated()) {
+    var source = computed.InvalidationSource;
+    Console.WriteLine(source.ToString(InvalidationSourceFormat.WholeChain));
+    // e.g. "Get(a) <- Increment(a) <- UserService.cs:42"
+}
+```
+
+<Tip>
+Enable `WholeChain` mode temporarily during debugging and revert to the default `OriginOnly` mode in production. The full chain consumes more memory and has a small CPU overhead.
+</Tip>
+
+## Isolating calls from dependency tracking
+
+Sometimes you need to call a compute method without creating a dependency — for example, reading data for a log entry inside another compute method without wanting the current computation to be invalidated whenever that data changes:
+
+```csharp
+[ComputeMethod]
+public virtual async Task<string> GetReport()
+{
+    var mainData = await GetMainData(); // Creates a dependency
+
+    using (Computed.BeginIsolation()) {
+        // This call happens but does NOT register as a dependency
+        var auditInfo = await GetAuditInfo();
+    }
+
+    return BuildReport(mainData);
+}
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Compute Services" href="/concepts/compute-services">
+    Back to how IComputeService and [ComputeMethod] define the data model.
+  </Card>
+  <Card title="States and invalidation" href="/concepts/states-and-invalidation">
+    Learn how ComputedState&lt;T&gt; adds an auto-update loop for reactive UIs.
+  </Card>
+  <Card title="Compute Service Clients" href="/distributed/compute-service-clients">
+    How RemoteComputed&lt;T&gt; extends this model across the network.
+  </Card>
+  <Card title="Performance" href="/advanced/performance">
+    Benchmarks and tips for squeezing the most out of Fusion's caching layer.
+  </Card>
+</CardGroup>

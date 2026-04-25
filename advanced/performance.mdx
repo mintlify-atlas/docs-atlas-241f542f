@@ -1,0 +1,236 @@
+---
+title: "Performance benchmarks and optimization guide"
+description: "Detailed benchmark results for Fusion's caching and ActualLab.Rpc, including 300M+ calls/sec throughput and what makes Fusion orders of magnitude faster."
+---
+
+Fusion's performance story has two parts: the **transparent cache** that turns compute service calls
+into in-memory lookups, and the **ActualLab.Rpc** transport that moves data between processes as
+fast as possible. This page presents real benchmark data for both, explains the design decisions
+that drive those numbers, and provides practical tuning advice for production deployments.
+
+## Test environment
+
+All benchmarks below were measured on:
+
+| Component | Specification |
+|-----------|---------------|
+| **CPU** | AMD Ryzen 9 9950X3D 16-core processor (32 logical cores with SMT) |
+| **RAM** | 96 GB DDR5 |
+| **OS** | Windows 11 |
+| **.NET** | 10.0.5 |
+
+## Compute Services benchmark
+
+The benchmark measures throughput of a repository-style `UserService.Get(userId)` that retrieves
+user records from a database. Two scenarios are compared:
+
+- **With Fusion**: `Get` is a `[ComputeMethod]`, so results are cached in memory. A database call
+  only happens after a mutation invalidates the entry.
+- **Without Fusion**: `Get` is a plain method that executes a SQL query on every call.
+
+The test uses a pool of 1,000 pre-populated user records. Each run performs multiple iterations
+and reports the best result from 3 runs.
+
+### Multiple readers + 1 mutator (all cores)
+
+This scenario simulates a realistic high-intensity workload: ~640 concurrent reader tasks (20 per
+CPU core) performing lookups, while a single mutator task periodically updates random user records.
+It tests how well Fusion handles cache invalidation under heavy concurrent load.
+
+| Test | SQLite | PostgreSQL |
+|------|--------|------------|
+| Without Fusion | 155.68K calls/s | 38.61K calls/s |
+| **With Fusion** | **316.34M calls/s** | **313.75M calls/s** |
+| Speedup | **2,032×** | **8,126×** |
+
+### Single reader, no mutators
+
+A single task performs sequential lookups with no concurrent mutations. This measures peak
+single-core lookup throughput.
+
+| Test | SQLite | PostgreSQL |
+|------|--------|------------|
+| Without Fusion | 55.70K calls/s | 1.78K calls/s |
+| **With Fusion** | **19.54M calls/s** | **19.66M calls/s** |
+| Speedup | **351×** | **11,045×** |
+
+### Key observations
+
+- **~315M calls/s with Fusion across concurrent readers** — regardless of the underlying database,
+  because the vast majority of calls are served from Fusion's lock-free in-memory cache. The database
+  is only hit after an actual mutation.
+- **Concurrent access amplifies the advantage**: Fusion's cache scales linearly with CPU cores,
+  while database access becomes the bottleneck under concurrency.
+- **SQLite vs PostgreSQL gap disappears with Fusion**: without Fusion, SQLite (in-process) is
+  dramatically faster than PostgreSQL (network round-trip). With Fusion, both are memory-bound
+  and perform identically.
+
+## Fusion Samples benchmark
+
+This benchmark from the [Fusion Samples repository](https://github.com/ActualLab/Fusion.Samples)
+measures throughput of a user lookup service with both local and remote access.
+
+### Local services
+
+| Test | Result | Speedup |
+|------|--------|---------|
+| Regular service | 112.07K calls/s | — |
+| **Fusion service** | **253.12M calls/s** | **~2,259×** |
+
+### Remote services
+
+| Test | Result | Speedup |
+|------|--------|---------|
+| HTTP client → regular service | 76.03K calls/s | — |
+| HTTP client → Fusion service | 305.22K calls/s | **~4×** |
+| ActualLab.Rpc client → Fusion service | 7.58M calls/s | **~100×** |
+| **Fusion client → Fusion service** | **216.00M calls/s** | **~2,841×** |
+
+The Fusion client achieves near-local performance even when talking to a remote server,
+because its local cache eliminates most round-trips entirely.
+
+## ActualLab.Rpc benchmark
+
+`ActualLab.Rpc` is the transport layer powering Fusion's distributed features. It can also be
+used independently. The following benchmarks compare it against gRPC and SignalR.
+
+### Calls per second (all cores, local loopback)
+
+| Test | ActualLab.Rpc | gRPC | SignalR | Speedup vs gRPC |
+|------|---------------|------|---------|---------|
+| Sum | **9.46M calls/s** | 1.30M calls/s | 5.03M calls/s | 7.3× |
+| GetUser | **8.75M calls/s** | 1.27M calls/s | 4.29M calls/s | 6.9× |
+| SayHello | **5.94M calls/s** | 1.19M calls/s | 2.16M calls/s | 5.0× |
+
+### Call latency under peak throughput (p50 / p95 / p99)
+
+| Framework | Sum | GetUser | SayHello |
+|-----------|-----|---------|----------|
+| **ActualLab.Rpc** | **1.2ms / 1.7ms / 7.9ms** | **1.4ms / 1.8ms / 5.6ms** | **2.0ms / 2.9ms / 7.4ms** |
+| gRPC | 2.2ms / 2.9ms / 8.0ms | 2.3ms / 3.2ms / 8.9ms | 2.4ms / 3.3ms / 8.7ms |
+| SignalR | 3.1ms / 4.0ms / 9.5ms | 3.7ms / 5.1ms / 10.2ms | 7.1ms / 10.3ms / 14.5ms |
+
+### Streaming throughput (items/s, all cores)
+
+| Test | ActualLab.Rpc | gRPC | SignalR | Speedup vs gRPC |
+|------|---------------|------|---------|---------|
+| Stream1 (1-byte items) | **97.55M items/s** | 42.70M items/s | 16.39M items/s | 2.3× |
+| Stream100 (100-byte items) | **43.31M items/s** | 25.14M items/s | 13.12M items/s | 1.7× |
+| Stream10K (10 KB items) | **808.56K items/s** | 578.52K items/s | 415.08K items/s | 1.4× |
+
+### Streaming throughput in GB/s
+
+| Test | ActualLab.Rpc | gRPC | SignalR |
+|------|---------------|------|---------|
+| Stream100 | **4.33 GB/s** | 2.51 GB/s | 1.31 GB/s |
+| Stream10K | **8.28 GB/s** | 5.92 GB/s | 4.25 GB/s |
+
+### Docker benchmark (4-core server)
+
+These results use Docker containers with CPU limits to simulate a realistic 4-core server
+deployment — the server is limited to 4 CPUs while the client uses 24. The setup matches
+the [grpc_bench](https://github.com/LesnyRumcajs/grpc_bench) methodology.
+
+| Framework | Sum | GetUser | SayHello |
+|-----------|-----|---------|----------|
+| **ActualLab.Rpc** | **4.75M calls/s** | **4.38M calls/s** | **2.52M calls/s** |
+| SignalR | 2.23M calls/s | 1.82M calls/s | 842.45K calls/s |
+| gRPC | 437.85K calls/s | 441.44K calls/s | 399.32K calls/s |
+| MagicOnion | 392.59K calls/s | 402.85K calls/s | 362.84K calls/s |
+| StreamJsonRpc | 265.72K calls/s | 226.77K calls/s | 99.09K calls/s |
+| HTTP | 105.25K calls/s | 103.12K calls/s | 88.18K calls/s |
+
+<Note>
+In the Docker benchmarks, `ActualLab.Rpc` is **10× faster than gRPC** on the `SayHello` test —
+the same workload that the grpc_bench project uses as its standard measurement.
+</Note>
+
+## What makes Fusion fast
+
+<CardGroup cols={2}>
+  <Card title="No round-trips for cache hits" icon="bolt">
+    A `[ComputeMethod]` with a consistent cached result returns instantly from memory.
+    No network, no database, no deserialization — the `.NET` object is returned directly.
+  </Card>
+  <Card title="No cloning" icon="copy">
+    The cached value is the exact `.NET` object returned from the first call. Subsequent
+    callers get a reference to the same object. This is CPU-cache-friendly and avoids the
+    deserialization overhead of external caches like Redis.
+  </Card>
+  <Card title="One allocation per call" icon="microchip">
+    `ActualLab.Interception` uses the `ArgumentList` struct hierarchy to pass arguments without
+    boxing. Each intercepted call allocates exactly one object — the `ArgumentList` wrapper.
+    Castle DynamicProxy allocates one `object[]` per argument.
+  </Card>
+  <Card title="MemoryPack serialization" icon="package">
+    `ActualLab.Rpc` uses [MemoryPack](https://github.com/Cysharp/MemoryPack) by default — the
+    fastest serializer on .NET that doesn't require runtime IL emit. MessagePack is also
+    supported if you need marginally higher throughput and can accept the IL emit requirement.
+  </Card>
+</CardGroup>
+
+<CardGroup cols={2}>
+  <Card title="Lock-free cache" icon="unlock">
+    `ComputedRegistry` uses lock-free concurrent data structures. Under many concurrent readers,
+    it scales linearly with CPU cores while a naive database backend becomes the bottleneck.
+  </Card>
+  <Card title="Lazy dependency graphs" icon="diagram-project">
+    Like `msbuild`, Fusion only recomputes what is actually needed after an invalidation.
+    Deep dependency chains multiply the savings: each intermediate layer that doesn't change
+    is not recomputed.
+  </Card>
+</CardGroup>
+
+## Performance tips
+
+### Set MinCacheDuration for hot compute methods
+
+By default, `Computed<T>` entries are evicted as soon as they become unobserved. For frequently
+called methods with no active observers (e.g., background refresh patterns), set a minimum
+cache duration to keep results in memory:
+
+```csharp
+[ComputeMethod(MinCacheDuration = 5)]  // keep in cache for at least 5 seconds
+public virtual async Task<UserInfo?> GetUser(long userId, CancellationToken ct = default)
+{
+    // ...
+}
+```
+
+### Keep hot paths inside [ComputeMethod]
+
+Code outside compute methods is never cached. If your compute method calls a helper that does
+expensive work, move that work into its own `[ComputeMethod]` so Fusion can cache it independently.
+
+### Design cache keys carefully
+
+`[ComputeMethod]` results are keyed on the method arguments. Passing large objects as keys causes
+hash collisions and slow equality checks. Prefer small, stable identifiers (IDs, enums, strings)
+as arguments, and load the full object inside the compute method.
+
+### Avoid unnecessary invalidations
+
+Each invalidation triggers a recompute for every active observer of that value. Batch mutations
+when possible so that a single invalidation covers multiple changes, rather than invalidating
+after each row update.
+
+### Use ActualLab.Rpc instead of HTTP for internal service calls
+
+The benchmark data shows that `ActualLab.Rpc` is ~100× faster than HTTP for calls that
+reach a Fusion service. For service-to-service communication within your infrastructure,
+prefer `ActualLab.Rpc` clients over REST/gRPC.
+
+### Choose MemoryPack for RPC serialization
+
+MemoryPack is the default and the fastest option that is NativeAOT-compatible. If you need
+to squeeze out a few more percent and can accept a dependency on runtime IL emit, MessagePack
+is slightly faster. System.Text.Json is available as a fallback for maximum compatibility.
+
+<CardGroup cols={2}>
+  <Card title="Scaling" icon="server" href="/advanced/scaling">
+    Learn how Fusion's lazy computation model enables horizontal scaling.
+  </Card>
+  <Card title="Interceptors and proxies" icon="gear" href="/advanced/interceptors-proxies">
+    Understand the one-allocation-per-call interception system behind these numbers.
+  </Card>
+</CardGroup>

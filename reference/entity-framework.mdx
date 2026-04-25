@@ -1,0 +1,146 @@
+---
+title: "ActualLab.Fusion.EntityFramework API reference"
+description: "Reference for EF Core integration: DbHub<TDbContext>, DbServiceBase, DbEntityResolver, sharding types, and log watching backends for multi-host invalidation."
+---
+
+`ActualLab.Fusion.EntityFramework` provides the infrastructure for using Entity Framework Core in Fusion applications. It handles DbContext lifecycle management, operation-scoped transactions for multi-host invalidation, efficient batched entity resolution, and database sharding.
+
+## Required packages
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion.EntityFramework` | Core EF extensions: DbHub, sharding, entity resolvers |
+| `ActualLab.Fusion.EntityFramework.Npgsql` | PostgreSQL LISTEN/NOTIFY for cross-host notifications |
+| `ActualLab.Fusion.EntityFramework.Redis` | Redis pub/sub for cross-host notifications |
+
+## Core types
+
+### DbHub\<TDbContext\>
+
+The central hub for all database operations in a Fusion service. Inject it into any service that needs database access.
+
+| Member | Description |
+|--------|-------------|
+| `CreateDbContext(ct)` | Creates a read-only DbContext |
+| `CreateDbContext(readWrite: true, ct)` | Creates a read-write DbContext with an operation scope |
+| `ShardResolver` | Resolves which shard to use for a given source |
+| `VersionGenerator` | Generates monotonic versions for optimistic concurrency |
+
+```csharp
+public class UserService(IServiceProvider services) : DbServiceBase<AppDbContext>(services), IComputeService
+{
+    [ComputeMethod]
+    public virtual async Task<User?> GetUser(long id, CancellationToken ct = default)
+    {
+        await using var db = await DbHub.CreateDbContext(ct);
+        return await db.Users.FindAsync([id], ct);
+    }
+
+    public async Task UpdateUser(long id, User update, CancellationToken ct = default)
+    {
+        await using var db = await DbHub.CreateDbContext(readWrite: true, ct);
+        var user = await db.Users.FindAsync([id], ct);
+        user!.ApplyUpdate(update);
+        await db.SaveChangesAsync(ct);
+        using (Invalidation.Begin())
+            _ = GetUser(id, default);
+    }
+}
+```
+
+### DbServiceBase\<TDbContext\>
+
+Base class for services that use `DbHub<TDbContext>`. Provides the `DbHub` property and standard service infrastructure.
+
+### DbContextBase
+
+Base class for your `DbContext` that solves EF Core pooled DbContext disposal issues. Inherit from this instead of `DbContext` when using EF Core pooling.
+
+### DbEntityResolver\<TDbContext, TKey, TDbEntity\>
+
+Resolves entities by key using `BatchProcessor` to coalesce multiple concurrent lookups into a single database query. Reduces N+1 query problems in high-concurrency scenarios.
+
+### DbEntityConverter\<TDbContext, TDbEntity, TModel\>
+
+Converts between database entity types and domain model types.
+
+## Setup
+
+```csharp
+services.AddDbContextServices<AppDbContext>(db => {
+    db.AddDbContextFactory(options => {
+        options.UseNpgsql(connectionString);
+    });
+    // For Operations Framework (multi-host invalidation):
+    db.AddOperations(operations => {
+        operations.AddNpgsqlOperationLogWatcher();
+    });
+});
+```
+
+## Operations
+
+These types are used by the [Operations Framework](/distributed/operations-framework) to persist and replicate commands across server instances.
+
+### DbOperationScope\<TDbContext\>
+
+Manages the transaction boundary, operation persistence, and commit for a single command execution. Created automatically when you call `DbHub.CreateDbContext(readWrite: true)`.
+
+### DbOperation
+
+The persisted operation entity stored in the database. Contains the command data, host ID, and completion status. Used by `DbOperationLogReader` to replicate invalidations across hosts.
+
+### DbEvent
+
+A persisted event entity with delayed or conditional processing support. Used for eventual-consistency event dispatch via `DbEventLogReader`.
+
+## Sharding
+
+Sharding lets you distribute data across multiple databases. Each shard is identified by a `DbShard` value.
+
+| Type | Description |
+|------|-------------|
+| `DbShard` | Identifies a specific database shard (wraps a string key) |
+| `DbShardResolver<TDbContext>` | Resolves the shard from a `Session`, `IHasShard`, or `ISessionCommand` |
+| `DbShardRegistry<TContext>` | Maintains the set of active shards |
+| `ShardDbContextFactory<TDbContext>` | Creates `DbContext` instances per shard |
+
+```csharp
+// Register sharding
+services.AddDbContextServices<AppDbContext>(db => {
+    db.AddSharding(sharding => {
+        sharding.AddShardRegistry(new[] { DbShard.None, new DbShard("shard1"), new DbShard("shard2") });
+        sharding.AddShardDbContextFactory();
+    });
+});
+```
+
+## Log watching
+
+Log watchers detect new operation log entries and trigger cross-host cache invalidation. Choose the backend that matches your infrastructure:
+
+| Type | Transport | Best for |
+|------|-----------|---------|
+| `NpgsqlDbLogWatcher` | PostgreSQL LISTEN/NOTIFY | PostgreSQL deployments |
+| `RedisDbLogWatcher` | Redis pub/sub | Multi-DB or existing Redis |
+| `FileSystemDbLogWatcher` | File system events | Development/testing |
+| `LocalDbLogWatcher` | In-process | Single-host testing |
+
+### Log processing types
+
+| Type | Description |
+|------|-------------|
+| `DbLogReader<TDbContext, TKey, TDbEntry, TOptions>` | Shard-aware batched log reader |
+| `DbLogWatcher<TDbContext, TDbEntry>` | Detects new log entries per shard |
+| `DbLogTrimmer` | Trims old log entries by age to prevent unbounded growth |
+| `DbOperationLogReader<TDbContext>` | Reads operation logs and triggers cache invalidation |
+| `DbEventLogReader<TDbContext>` | Reads event logs and dispatches commands |
+
+<CardGroup cols={2}>
+  <Card title="Operations Framework" icon="arrows-spin" href="/distributed/operations-framework">
+    Learn how multi-host invalidation works end-to-end.
+  </Card>
+  <Card title="Advanced: Entity Framework" icon="database" href="/advanced/entity-framework">
+    Practical guide to using EF Core integration in your Fusion app.
+  </Card>
+</CardGroup>

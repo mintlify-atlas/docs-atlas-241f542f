@@ -1,0 +1,331 @@
+---
+title: "ActualLab.Rpc: the fastest RPC protocol for .NET"
+description: "ActualLab.Rpc is a high-performance WebSocket-based RPC framework that outperforms gRPC and SignalR. Learn how to set up RPC services and the wire format."
+---
+
+ActualLab.Rpc is a high-performance RPC framework for .NET that lets you call methods on remote services as if they were local. It uses WebSockets as its default transport and is purpose-built to power Fusion's Compute Service Client scenario — but it works equally well as a standalone RPC layer without Fusion's caching.
+
+## What is ActualLab.Rpc?
+
+ActualLab.Rpc provides a contract-first, proxy-based RPC layer for .NET. You define a shared service interface, register it on both client and server, and the framework generates the transport plumbing automatically.
+
+Key characteristics:
+
+- **WebSocket transport** — bidirectional, low-latency, works through firewalls and load balancers
+- **Extensible transport** — designed to run on any packet-based or streaming protocol; WebTransport support is planned
+- **MemoryPack serialization** — binary format with near-zero allocation per call
+- **Fusion-aware** — natively supports Compute Service Clients, streaming (`RpcStream<T>`), and fire-and-forget (`RpcNoWait`)
+- **Standalone use** — add `ActualLab.Rpc` alone if you want raw RPC without caching
+
+## Performance comparison
+
+Benchmarks were run on an AMD Ryzen 9 9950X3D (32 logical cores), Windows 11, .NET 10.
+
+### Calls (million calls/s, bare-metal)
+
+| Test | ActualLab.Rpc | SignalR | gRPC | Speedup |
+|------|--------------|---------|------|---------|
+| Sum | **9.46 M/s** | 5.03 M/s | 1.30 M/s | 1.9–7.3× |
+| GetUser | **8.75 M/s** | 4.29 M/s | 1.27 M/s | 2.0–6.9× |
+| SayHello | **5.94 M/s** | 2.16 M/s | 1.19 M/s | 2.8–5.0× |
+
+### Latency at peak throughput (p50 / p95 / p99)
+
+| Framework | Sum | GetUser | SayHello |
+|-----------|-----|---------|----------|
+| ActualLab.Rpc | **1.2 / 1.7 / 7.9 ms** | **1.4 / 1.8 / 5.6 ms** | **2.0 / 2.9 / 7.4 ms** |
+| gRPC | 2.2 / 2.9 / 8.0 ms | 2.3 / 3.2 / 8.9 ms | 2.4 / 3.3 / 8.7 ms |
+| SignalR | 3.1 / 4.0 / 9.5 ms | 3.7 / 5.1 / 10.2 ms | 7.1 / 10.3 / 14.5 ms |
+
+### Streams (million items/s, bare-metal)
+
+| Test | ActualLab.Rpc | gRPC | SignalR |
+|------|--------------|------|---------|
+| Stream1 (1-byte items) | **97.55 M/s** | 42.70 M/s | 16.39 M/s |
+| Stream100 (100-byte items) | **43.31 M/s** | 25.14 M/s | 13.12 M/s |
+| Stream10K (10 KB items) | **808.56 K/s** | 578.52 K/s | 415.08 K/s |
+
+<Note>
+For full benchmark methodology, Docker-based results (4-CPU server), and comparisons with MagicOnion, StreamJsonRpc, and HTTP, see [Performance benchmarks](/advanced/performance).
+</Note>
+
+## Required packages
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Rpc` | Core RPC: WebSocket transport, service client proxies |
+| `ActualLab.Rpc.Server` | Server hosting: ASP.NET Core endpoint, WebSocket server |
+| `ActualLab.Fusion` | _(optional)_ Compute Service Clients; already references `ActualLab.Rpc` |
+| `ActualLab.Fusion.Server` | _(optional)_ Server-side Fusion; already references `ActualLab.Rpc.Server` |
+
+<Tip>
+Use `ActualLab.Rpc` standalone for high-performance RPC without Fusion's caching. Add `ActualLab.Fusion` / `ActualLab.Fusion.Server` only when you need Compute Service Clients with automatic invalidation propagation.
+</Tip>
+
+## Core concepts
+
+ActualLab.Rpc is built around four main abstractions.
+
+<CardGroup cols={2}>
+  <Card title="IRpcService" icon="brackets-curly">
+    Marker interface for any service exposed over RPC. Defines the shared contract between client and server.
+  </Card>
+  <Card title="RpcHub" icon="network-wired">
+    Central singleton managing peer connections, service registries, serialization formats, and configuration.
+  </Card>
+  <Card title="RpcPeer" icon="server">
+    Manages a single connection — handshake, message processing, call tracking, and reconnection. `RpcClientPeer` initiates connections; `RpcServerPeer` accepts them.
+  </Card>
+  <Card title="RpcConnection" icon="plug">
+    Wraps a `Channel<RpcMessage>` and connection metadata. Passed to `RpcPeer` when a transport connection is established.
+  </Card>
+</CardGroup>
+
+### IRpcService marker interface
+
+Any interface you want to expose via RPC must extend `IRpcService`:
+
+```csharp
+public interface ICartService : IRpcService
+{
+    Task<Cart> GetCart(long id, CancellationToken cancellationToken = default);
+    Task UpdateCart(long id, Cart cart, CancellationToken cancellationToken = default);
+}
+```
+
+For Compute Service Clients (Fusion-aware), extend `IComputeService` instead and annotate compute methods with `[ComputeMethod]`:
+
+```csharp
+public interface ICartService : IComputeService
+{
+    [ComputeMethod]
+    Task<Cart> GetCart(long id, CancellationToken cancellationToken = default);
+}
+```
+
+### RpcHub
+
+`RpcHub` is the entry point for advanced scenarios — accessing peers directly, resolving client proxies, or inspecting the service registry:
+
+```csharp
+var rpcHub = services.GetRequiredService<RpcHub>();
+
+// Resolve a client proxy for a service
+var cartService = rpcHub.GetClient<ICartService>();
+
+// Access the default outbound peer
+var peer = rpcHub.DefaultPeer;
+
+// Access well-known peer refs
+RpcPeerRef.Default   // default remote peer
+RpcPeerRef.Loopback  // in-process loopback (use in tests)
+RpcPeerRef.Local     // same-process local calls
+```
+
+### RpcPeer
+
+`RpcPeer` manages the connection lifecycle — connecting, reconnecting on failure, and processing messages:
+
+```csharp
+// Wait until connected
+await peer.WhenConnected(cancellationToken);
+
+// Check connection status
+if (peer.IsConnected()) { /* ... */ }
+
+// Disconnect explicitly
+await peer.Disconnect();
+```
+
+## Setting up an RPC server
+
+<Steps>
+  <Step title="Install packages">
+    ```bash
+    dotnet add package ActualLab.Fusion.Server
+    ```
+  </Step>
+  <Step title="Register services">
+    In `Program.cs`, add Fusion and register the service as a server:
+
+    ```csharp
+    var builder = WebApplication.CreateBuilder();
+
+    // Register Fusion with RpcServiceMode.Server as the default
+    // — every fusion.AddService() call also exposes it over RPC
+    var fusion = builder.Services.AddFusion(RpcServiceMode.Server);
+    fusion.AddWebServer();                                           // adds the RPC server middleware
+    fusion.AddService<IChatService, ChatService>(RpcServiceMode.Server);
+    ```
+  </Step>
+  <Step title="Enable WebSockets and map the endpoint">
+    ```csharp
+    var app = builder.Build();
+    app.UseWebSockets();           // enable WebSocket support in Kestrel
+    app.MapRpcWebSocketServer();   // mount the ActualLab.Rpc endpoint at /rpc/ws
+    await app.RunAsync("http://localhost:22222/");
+    ```
+  </Step>
+</Steps>
+
+### Custom endpoint paths
+
+By default the server listens at `/rpc/ws` (public API) and `/backend/rpc/ws` (backend-only). Both paths can be customized:
+
+```csharp
+builder.Services.Configure<RpcWebSocketServerOptions>(o => {
+    o.RequestPath        = "/api/rpc";
+    o.BackendRequestPath = "/internal/rpc"; // never expose this publicly
+});
+```
+
+<Warning>
+`BackendRequestPath` must never be publicly accessible. Restrict it to your internal network or service mesh.
+</Warning>
+
+## Setting up an RPC client
+
+<Steps>
+  <Step title="Install packages">
+    ```bash
+    dotnet add package ActualLab.Fusion
+    ```
+  </Step>
+  <Step title="Register Fusion and the WebSocket client">
+    ```csharp
+    var fusion = services.AddFusion();
+    var rpc    = fusion.Rpc; // same as services.AddRpc()
+
+    rpc.AddWebSocketClient("http://localhost:22222/"); // base URL of the server
+    fusion.AddClient<IChatService>();                  // register a Compute Service Client
+    ```
+
+    For plain RPC clients without Fusion caching, use `IRpcService` in the interface and `rpc.AddClient<ICartService>()`.
+  </Step>
+  <Step title="Resolve and use the client">
+    The client is registered in DI and can be injected like any other service:
+
+    ```csharp
+    var chatClient = services.GetRequiredService<IChatService>();
+    await chatClient.Post("Hello, World!");
+    var messages = await chatClient.GetRecentMessages();
+    ```
+  </Step>
+</Steps>
+
+### Custom host URL resolution
+
+```csharp
+services.Configure<RpcWebSocketClientOptions>(o => {
+    o.HostUrlResolver = peer => configuration["ApiUrl"];
+});
+```
+
+### Rerouting delays (for topology changes)
+
+```csharp
+services.Configure<RpcOutboundCallOptions>(o => {
+    o.ReroutingDelays = RetryDelaySeq.Exp(0.5, 10); // 0.5 s to 10 s exponential backoff
+});
+```
+
+## RpcStream\<T\> — bidirectional streaming
+
+`RpcStream<T>` enables efficient server-to-client and client-to-server streaming. Unlike `IAsyncEnumerable<T>`, it supports serialization across multiple formats, embedding inside records, flow control, and reconnection.
+
+```csharp
+public interface IDataService : IRpcService
+{
+    // Server streams to client
+    Task<RpcStream<Item>> GetItems(CancellationToken cancellationToken = default);
+
+    // Client streams to server
+    Task<int> Sum(RpcStream<int> stream, CancellationToken cancellationToken = default);
+}
+```
+
+Server implementation:
+
+```csharp
+public Task<RpcStream<Item>> GetItems(CancellationToken cancellationToken)
+    => Task.FromResult(RpcStream.New(GetItemsAsync(cancellationToken)));
+
+private async IAsyncEnumerable<Item> GetItemsAsync(
+    [EnumeratorCancellation] CancellationToken cancellationToken)
+{
+    for (var i = 0; i < 100; i++) {
+        yield return new Item(i);
+        await Task.Delay(100, cancellationToken);
+    }
+}
+```
+
+Client consumption:
+
+```csharp
+var stream = await dataService.GetItems(cancellationToken);
+await foreach (var item in stream.WithCancellation(cancellationToken))
+    Console.WriteLine(item);
+```
+
+<Note>
+Remote `RpcStream<T>` instances can only be enumerated once. For full streaming documentation including nested streams, real-time mode, and backpressure configuration, see the [RpcStream guide](/reference/rpc).
+</Note>
+
+## RpcNoWait — fire-and-forget calls
+
+Use `Task<RpcNoWait>` as the return type for calls that do not need a response. Common uses include analytics events, heartbeat/ping messages, and server-to-client push (reverse RPC):
+
+```csharp
+public interface IAnalyticsService : IRpcService
+{
+    Task<RpcNoWait> TrackEvent(string eventName);
+}
+
+// Implementation
+public Task<RpcNoWait> TrackEvent(string eventName)
+{
+    // process event...
+    return RpcNoWait.Tasks.Completed;
+}
+
+// Usage — await completes immediately after sending
+await analyticsService.TrackEvent("page_view");
+```
+
+<Warning>
+`RpcNoWait` calls are dropped if there is no active connection — they are not queued or retried. To maximize delivery likelihood, wait for the peer to connect first:
+
+```csharp
+var peer = services.RpcHub().GetClientPeer(RpcPeerRef.Default);
+await peer.WhenConnected(cancellationToken);
+await analyticsService.TrackEvent("page_view");
+```
+</Warning>
+
+## What makes it fast
+
+ActualLab.Rpc's performance stems from several design decisions:
+
+- **MemoryPack serialization** — zero-copy binary serialization; the default format for RPC messages
+- **~1 allocation per call** — the message channel, call tracking, and deserialization are designed to minimize GC pressure
+- **Batched frame delivery** — multiple messages are coalesced into a single WebSocket frame when the sender is busy, reducing syscall overhead
+- **Lock-free call tracking** — inbound and outbound call registries use concurrent data structures to avoid contention under high parallelism
+- **Fusion cache layer on top** — when used with Compute Service Clients, cache hits bypass the network entirely and process at ~10 million calls/second locally
+
+## Advanced features
+
+<CardGroup cols={2}>
+  <Card title="Compute Service Clients" icon="arrows-spin" href="/distributed/compute-service-clients">
+    Server-side invalidations automatically propagate to clients. Cache hits are served locally at 200× the speed of raw RPC.
+  </Card>
+  <Card title="Operations Framework" icon="database" href="/distributed/operations-framework">
+    Multi-host cache invalidation for distributed deployments using database-backed operation logs.
+  </Card>
+  <Card title="Call routing" icon="route" href="/reference/rpc">
+    Route calls to specific shards or nodes using custom `RouterFactory` and dynamic `RpcPeerRef`.
+  </Card>
+  <Card title="Performance benchmarks" icon="chart-bar" href="/advanced/performance">
+    Full benchmark results: bare-metal, Docker (4-CPU server), streaming throughput, and latency percentiles.
+  </Card>
+</CardGroup>

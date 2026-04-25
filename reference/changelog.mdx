@@ -1,0 +1,71 @@
+---
+title: "ActualLab.Fusion changelog"
+description: "Release history for ActualLab.Fusion. Recent versions with breaking changes, new features, and bug fixes. NuGet and npm packages ship matching version numbers."
+---
+
+ActualLab.Fusion follows [Semantic Versioning](https://semver.org/). The version number after `+` (e.g., `+279ac90c`) is the git commit hash and is not included in the NuGet package version. npm packages (`@actuallab/*`) ship matching version numbers.
+
+For real-time release notifications, join [Fusion @ Voxt.ai](https://voxt.ai/chat/s-1KCdcYy9z2-uJVPKZsbEo).
+
+The full changelog is available on [GitHub](https://github.com/ActualLab/Fusion/blob/master/docs/CHANGELOG.md).
+
+<AccordionGroup>
+
+<Accordion title="12.3.74 | npm: 12.3.70 — 2026-04-23">
+
+**Added**
+- Nerdbank MessagePack converters for a core set of RPC and serialization types: `Result<T>`, `ExceptionInfo`, `VersionSet`, `RpcCacheKey`, `RpcCacheValue`, `RpcHandshake`, `RpcHeader`, `RpcHeaderKey`, `RpcMethodRef`, and `RpcObjectId`.
+- All converters emit the same array-based wire shape used by MessagePack-CSharp, so `msgpackX` and `nmsgpackX` RPC formats are now fully byte-compatible — clients and servers can mix Nerdbank.MessagePack and MessagePack-CSharp without re-serialization.
+- `NerdbankCrossCompatTest` cases covering the new RPC converters.
+
+</Accordion>
+
+<Accordion title="12.3.72 | npm: 12.3.70 — 2026-04-23">
+
+**Fixed**
+- `ApiMapNerdbankConverter<TKey, TValue>` and `ImmutableOptionSetNerdbankConverter` now also accept the legacy array-of-kv-pairs wire shape in addition to the standard map shape. Keeps DB blobs written by the MessagePack-CSharp source-generated collection formatter readable after the v12.3.70 migration to Nerdbank — no migration step required for existing stored payloads.
+
+</Accordion>
+
+<Accordion title="12.3.70 | npm: 12.3.70 — 2026-04-22">
+
+**Added**
+- Nerdbank MessagePack converters for `PropertyBag`, `ImmutableOptionSet`, `ApiMap<TKey, TValue>`, and `TypeDecoratingUniSerialized<T>` — closes the wire-compat gap where Nerdbank's default reflection shape couldn't express the legacy `[Key(N)]` index-based layouts used by MessagePack-CSharp.
+- `TextSerializedNerdbankConverter<T, TSerialized>` and `NewtonsoftJsonSerializedNerdbankConverter<T>` — fixes cross-serializer wire gap.
+- `NerdbankCrossCompatTest` suite for catching wire-format divergence.
+- TypeScript: `useBigInt64: true` in the default `msgpack` encoder — `bigint` values now serialize as msgpack int64/uint64 for .NET `long` field compatibility.
+
+**Changed**
+- `TypeDecoratingUniSerialized<T>` wire format aligned with MessagePack-CSharp's `[Key(0)] MessagePackData` layout.
+- TypeScript: upgraded `@msgpack/msgpack` to v3.1.3.
+
+**Fixed**
+- TypeScript RPC: `Dictionary<int, byte[]>` arguments now serialize correctly over msgpack.
+
+</Accordion>
+
+<Accordion title="12.3.63 | npm: 12.3.64 — 2026-04-21">
+
+**Added**
+- TypeScript: `RpcPeer.disconnect()` — closes the current WebSocket connection without disposing the peer. The run loop detects the disconnect and reopens the connection automatically.
+
+**Changed**
+- `RpcStream.Disconnect()` is now public (was previously an explicit interface implementation). Callers holding an `RpcStream` can now end it directly without casting to `IRpcObject`.
+
+**Fixed**
+- `RpcStream`: reordered the disconnect path so the `$sys.AckEnd` close message is always sent before `_isDisconnected` flips. Closes a race where a stream disconnecting during reconnect could skip its close notification.
+
+</Accordion>
+
+<Accordion title="12.3.60 | npm: 12.3.60 — 2026-04-20">
+
+**Added**
+- Custom MessagePack formatters for core serialization types: `ImmutableBimapMessagePackFormatter`, `ResultMessagePackFormatter`, `BoxMessagePackFormatter`, `MutableBoxMessagePackFormatter` — registered in `DefaultMessagePackResolver`.
+
+</Accordion>
+
+</AccordionGroup>
+
+<Note>
+The full changelog with all historical versions is on [GitHub](https://github.com/ActualLab/Fusion/blob/master/docs/CHANGELOG.md). The current NuGet version is shown in the [README badge](https://github.com/ActualLab/Fusion#readme).
+</Note>

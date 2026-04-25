@@ -1,0 +1,371 @@
+---
+title: "Real-time Blazor components with Fusion"
+description: "How to build Blazor components that automatically re-render when server-side data changes using ComputedStateComponent<T> and related base classes."
+---
+
+Fusion integrates directly with Blazor's component model to provide automatic real-time UI updates. Instead of manually polling or wiring up SignalR subscriptions, you override a single `ComputeState` method and Fusion takes care of the rest — tracking dependencies, invalidating stale state, recomputing values, and triggering re-renders whenever the underlying data changes on the server.
+
+## Required packages
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion.Blazor` | Component base classes: `ComputedStateComponent<T>`, `MixedStateComponent<T, TM>`, etc. |
+| `ActualLab.Fusion` | Core Fusion (automatically referenced by the Blazor package) |
+
+```bash
+dotnet add package ActualLab.Fusion.Blazor
+```
+
+<Tip>
+For authentication features (`AuthStateProvider`, `ClientAuthHelper`, `CascadingAuthState`), also add `ActualLab.Fusion.Blazor.Authentication`. See [Authentication](/blazor/authentication) for details.
+</Tip>
+
+## Component hierarchy
+
+Fusion ships a hierarchy of Blazor component base classes. Each layer adds a specific capability so you can inherit exactly the level you need.
+
+| Class | Purpose |
+|-------|---------|
+| `FusionComponentBase` | Base class with optimized parameter comparison and event handling |
+| `CircuitHubComponentBase` | Adds `CircuitHub` access and shortcuts to common services |
+| `StatefulComponentBase<T>` | Adds a `State` that triggers re-renders on change |
+| `ComputedStateComponent<T>` | Auto-computed state with full Fusion dependency tracking |
+| `ComputedRenderStateComponent<T>` | Skips re-renders when the state snapshot has not changed |
+| `MixedStateComponent<T, TMutableState>` | Combines computed server state with local mutable state |
+
+## ComputedStateComponent&lt;T&gt;
+
+`ComputedStateComponent<T>` is the primary base class for real-time Blazor components. You declare what data the component needs inside `ComputeState`, and Fusion automatically re-renders the component whenever any dependency is invalidated.
+
+### How it works
+
+1. On initialization the component creates a `ComputedState<T>` backed by your `ComputeState` implementation.
+2. Fusion runs `ComputeState` inside a dependency-tracking context — every `[ComputeMethod]` call is recorded.
+3. When any recorded dependency is invalidated (e.g., a Compute Service method result changes), the state recomputes.
+4. After recomputation, `StateHasChanged()` is called and the component re-renders.
+
+### Key members
+
+| Member | Description |
+|--------|-------------|
+| `State` | The `ComputedState<T>` instance; access its `Value`, `Error`, `HasValue` properties |
+| `ComputeState(CancellationToken)` | **Override this** — return the data to display |
+| `GetStateOptions()` | Override to configure the initial value, update delayer, or category |
+| `Options` | `ComputedStateComponentOptions` flags controlling lifecycle behaviour |
+
+### Basic example
+
+```razor
+@inherits ComputedStateComponent<MyData>
+@inject IMyService MyService
+
+@if (!State.HasValue) {
+    <p>Loading...</p>
+} else if (State.Error != null) {
+    <p class="error">@State.Error.Message</p>
+} else {
+    <div>@State.Value.Name</div>
+}
+
+@code {
+    [Parameter] public long Id { get; set; }
+
+    protected override Task<MyData> ComputeState(CancellationToken cancellationToken)
+        => MyService.Get(Id, cancellationToken);
+}
+```
+
+### Configuring update delays
+
+Override `GetStateOptions()` to control how quickly the component reacts to invalidations:
+
+```razor
+@code {
+    protected override ComputedState<MyData>.Options GetStateOptions()
+        => new() {
+            UpdateDelayer = FixedDelayer.Get(0.5), // 0.5-second delay before recompute
+        };
+}
+```
+
+### Triggering an immediate recompute
+
+After a user action you may want instant feedback without waiting for the delayer:
+
+```razor
+@code {
+    private async Task OnButtonClick()
+    {
+        await SomeAction();
+        _ = State.Recompute(); // Kick off an immediate recompute
+    }
+}
+```
+
+### ComputedStateComponentOptions flags
+
+| Flag | Description |
+|------|-------------|
+| `RecomputeStateOnParameterChange` | Calls `State.Recompute()` when component parameters change |
+| `RenderInconsistentState` | Allows rendering while state is still being recomputed |
+| `UseParametersSetRenderPoint` | Triggers a render after `OnParametersSet` |
+| `UseInitializedAsyncRenderPoint` | Triggers a render after `OnInitializedAsync` |
+| `UseParametersSetAsyncRenderPoint` | Triggers a render after `OnParametersSetAsync` |
+| `UseAllRenderPoints` | Combination of all render-point flags |
+| `ComputeStateOnThreadPool` | Runs `ComputeState` on the thread pool instead of the Blazor dispatcher |
+
+The static default is `RecomputeStateOnParameterChange | UseAllRenderPoints`.
+
+### Thread-pool computation
+
+The `ComputeStateOnThreadPool` flag is relevant only on Blazor Server, which has a per-circuit `SynchronizationContext`. Enabling it moves `ComputeState` off the dispatcher, preventing long-running computations from blocking the UI. On Blazor WebAssembly the flag has no effect because everything already runs on the single UI thread.
+
+## Handling loading state and errors
+
+```razor
+@inherits ComputedStateComponent<MyData>
+
+@if (!State.HasValue) {
+    <Loading />
+} else if (State.Error != null) {
+    <Error Message="@State.Error.Message" />
+} else {
+    <Content Data="@State.Value" />
+}
+```
+
+### Keeping the last valid value visible
+
+Use `State.LastNonErrorValue` to continue showing stale-but-valid data while an error is active:
+
+```razor
+@if (State.LastNonErrorValue is { } data) {
+    <Content Data="@data" />
+}
+@if (State.Error != null) {
+    <ErrorBanner Message="@State.Error.Message" />
+}
+```
+
+## Fetching multiple values
+
+Wrap multiple results in a tuple to compute them together in a single `ComputeState` call:
+
+```razor
+@inherits ComputedStateComponent<(User User, List<Order> Orders)>
+
+@code {
+    [Parameter] public long UserId { get; set; }
+
+    protected override async Task<(User, List<Order>)> ComputeState(CancellationToken ct)
+    {
+        var user   = await UserService.Get(UserId, ct);
+        var orders = await OrderService.GetByUser(UserId, ct);
+        return (user, orders);
+    }
+}
+```
+
+## MixedStateComponent&lt;T, TMutableState&gt;
+
+`MixedStateComponent<T, TMutableState>` extends `ComputedStateComponent<T>` with a built-in `MutableState<TMutableState>` for local UI state such as form inputs or search terms. Changes to `MutableState` immediately trigger a recompute of the computed state — no manual wiring required.
+
+### Key members
+
+| Member | Description |
+|--------|-------------|
+| `MutableState` | `MutableState<TMutableState>` — bind form inputs to this |
+| `CreateMutableState()` | Override to provide a custom initial value |
+| `GetMutableStateOptions()` | Override to configure the mutable state |
+
+### Search form example
+
+```razor
+@inherits MixedStateComponent<SearchResults, SearchForm>
+@inject ISearchService SearchService
+
+<input @bind="MutableState.Value.Query" @bind:event="oninput" />
+
+@if (State.HasValue) {
+    @foreach (var item in State.Value.Items) {
+        <div>@item.Name</div>
+    }
+}
+
+@code {
+    protected override async Task<SearchResults> ComputeState(CancellationToken ct)
+    {
+        var form = MutableState.Value;
+        return await SearchService.Search(form.Query, ct);
+    }
+}
+```
+
+<Note>
+You do not need to call `MutableState.Use()` inside `ComputeState`. The dependency is established automatically — whenever `MutableState` changes, `State` recomputes immediately (bypassing any update delayer).
+</Note>
+
+## ComputedRenderStateComponent&lt;T&gt;
+
+`ComputedRenderStateComponent<T>` extends `ComputedStateComponent<T>` and overrides `ShouldRender()` to compare the current state snapshot with the last rendered snapshot. If they are the same object, the render is skipped. This is useful for components that may receive frequent render notifications but whose data rarely changes.
+
+Its default options are `RecomputeStateOnParameterChange` only — the extra render-point flags are not needed because rendering is gated by `ShouldRender()`.
+
+## FusionComponentBase
+
+`FusionComponentBase` is the foundation for all Fusion components. It overrides `SetParametersAsync` to compare incoming parameter values before processing them and implements `IHandleEvent` to optionally suppress `StateHasChanged` calls after event handlers.
+
+### Key properties
+
+| Property | Description |
+|----------|-------------|
+| `DefaultParameterComparisonMode` *(static)* | Controls parameter comparison globally across all components |
+| `MustRenderAfterEvent` | When `true`, calls `StateHasChanged` after event handlers |
+| `ComponentInfo` | Cached parameter metadata used for comparison |
+| `ParameterSetIndex` | Number of times `SetParametersAsync` has been called (0 = not yet initialized) |
+
+### Setting a global comparison mode
+
+```csharp
+// In Program.cs
+FusionComponentBase.DefaultParameterComparisonMode = ParameterComparisonMode.Custom;
+```
+
+### Per-component and per-parameter comparison
+
+```csharp
+// Apply a comparison mode to one component
+[FusionComponent(ParameterComparisonMode.Custom)]
+public class MyComponent : ComputedStateComponent<MyData> { }
+
+// Apply a specific comparer to one parameter
+[Parameter]
+[ParameterComparer(typeof(ByValueParameterComparer))]
+public MyStruct Value { get; set; }
+```
+
+## CircuitHubComponentBase
+
+`CircuitHubComponentBase` extends `FusionComponentBase` and injects `CircuitHub` — the scoped service cache for a Blazor circuit. It exposes the most commonly needed services as protected properties so you don't have to inject them individually.
+
+### Shortcuts provided
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `CircuitHub` | `CircuitHub` | The scoped circuit hub |
+| `Services` | `IServiceProvider` | Shortcut to `CircuitHub.Services` |
+| `Session` | `Session` | Current user session |
+| `StateFactory` | `StateFactory` | Factory for creating states |
+| `UICommander` | `UICommander` | Executes UI commands |
+| `Nav` | `NavigationManager` | Blazor navigation manager |
+| `JS` | `IJSRuntime` | JavaScript interop runtime |
+
+### Checking the render mode
+
+```razor
+@inherits CircuitHubComponentBase
+
+@code {
+    protected override void OnInitialized()
+    {
+        if (CircuitHub.IsPrerendering) {
+            // Skip expensive operations during prerender
+            return;
+        }
+        // Safe to do expensive work here
+    }
+}
+```
+
+## Service registration
+
+### Blazor Server
+
+```csharp
+var fusion = services.AddFusion();
+
+fusion.AddFusionTime();          // Example built-in compute service
+fusion.AddService<CounterService>();
+
+services.AddServerSideBlazor(o => o.DetailedErrors = true);
+services.AddRazorComponents().AddInteractiveServerComponents();
+fusion.AddBlazor();
+
+// Update delay for all ComputedStateComponents
+services.AddScoped<IUpdateDelayer>(_ => FixedDelayer.MinDelay);
+```
+
+```csharp
+// App pipeline
+app.UseFusionSession();
+app.UseRouting();
+app.UseAntiforgery();
+app.MapStaticAssets();
+app.MapRazorComponents<_HostPage>()
+    .AddInteractiveServerRenderMode();
+```
+
+### Hybrid (Server + WebAssembly)
+
+<Tabs>
+  <Tab title="Server">
+    ```csharp
+    var fusion = services.AddFusion(RpcServiceMode.Server, true);
+    var fusionServer = fusion.AddWebServer();
+
+    fusion.AddServer<ITodoApi, TodoApi>();
+
+    services.AddServerSideBlazor(o => o.DetailedErrors = true);
+    services.AddRazorComponents()
+        .AddInteractiveServerComponents()
+        .AddInteractiveWebAssemblyComponents();
+    fusion.AddBlazor();
+    ```
+
+    ```csharp
+    app.UseWebSockets(new WebSocketOptions() {
+        KeepAliveInterval = TimeSpan.FromSeconds(30),
+    });
+    app.UseFusionSession();
+    app.UseRouting();
+    app.UseAntiforgery();
+    app.MapStaticAssets();
+    app.MapRazorComponents<_HostPage>()
+        .AddInteractiveServerRenderMode()
+        .AddInteractiveWebAssemblyRenderMode()
+        .AddAdditionalAssemblies(typeof(App).Assembly);
+    app.MapRpcWebSocketServer();
+    ```
+  </Tab>
+  <Tab title="WebAssembly client">
+    ```csharp
+    var fusion = services.AddFusion();
+    fusion.AddAuthClient();
+    fusion.AddBlazor().AddAuthentication().AddPresenceReporter();
+
+    fusion.AddClient<ITodoApi>();
+
+    fusion.Rpc.AddWebSocketClient(builder.HostEnvironment.BaseAddress);
+
+    // Responsive update delayer: instant after user actions, 250ms otherwise
+    services.AddScoped<IUpdateDelayer>(c => new UpdateDelayer(c.UIActionTracker(), 0.25));
+    ```
+  </Tab>
+</Tabs>
+
+## What's next
+
+<CardGroup cols={2}>
+  <Card title="UICommander" href="/blazor/ui-commander">
+    Execute commands from Blazor UI and get instant, tracked feedback.
+  </Card>
+  <Card title="Authentication" href="/blazor/authentication">
+    Add real-time authentication state to your Blazor app.
+  </Card>
+  <Card title="Compute Services" href="/concepts/compute-services">
+    Learn how the compute methods that power real-time components work.
+  </Card>
+  <Card title="States & Invalidation" href="/concepts/states-and-invalidation">
+    Understand IState, ComputedState, and how invalidation propagates.
+  </Card>
+</CardGroup>

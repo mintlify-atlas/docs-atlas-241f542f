@@ -1,81 +1,200 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
-icon: 'rocket'
+title: "Get started with ActualLab.Fusion"
+description: "Step-by-step guide to installing ActualLab.Fusion and building your first real-time Blazor component with automatic caching and live UI updates."
 ---
 
-## Get started in three steps
+This guide walks you through adding `ActualLab.Fusion` to a .NET project and building a working real-time counter: a Blazor component that updates live whenever the underlying data changes, with no SignalR hubs, no manual subscriptions, and no extra infrastructure.
 
-Get your documentation site running locally and make your first customization.
+By the end you will have a compute service that caches its results automatically, a Blazor component that re-renders whenever those results are invalidated, and a clear mental model of how Fusion connects data changes to UI updates.
 
-### Step 1: Set up your local environment
+<Note>
+To explore complete, runnable samples — including a full chat app with Blazor Server and WebAssembly hosting — clone the [Fusion Samples repository](https://github.com/ActualLab/Fusion.Samples) and follow its README.
+</Note>
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+## Prerequisites
 
-### Step 2: Deploy your changes
+- .NET 8 or later
+- A Blazor Server or Blazor WebAssembly project (or any .NET project with a DI container)
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+## Setup
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+<Steps>
+  <Step title="Install the NuGet package">
+    Add `ActualLab.Fusion` to your project. For a Blazor app, also add `ActualLab.Fusion.Blazor`:
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    ```bash
+    dotnet add package ActualLab.Fusion
+    dotnet add package ActualLab.Fusion.Blazor
+    ```
 
-### Step 3: Go live
+    For server-side hosting (exposing Compute Services over RPC or HTTP), also add:
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    ```bash
+    dotnet add package ActualLab.Fusion.Server
+    ```
+
+    See [NuGet packages](/packages) for a full breakdown of which packages apply to each scenario.
+  </Step>
+
+  <Step title="Create a compute service">
+    A compute service is a class that implements the `IComputeService` tagging interface. Methods that should be cached and tracked are marked with `[ComputeMethod]` and declared `virtual async`.
+
+    The example below is a counter service: `Get` reads the current count for a key, and `Increment` updates it and invalidates the cached result.
+
+    ```csharp
+    using ActualLab.Fusion;
+    using System.Collections.Concurrent;
+
+    public class CounterService : IComputeService
+    {
+        private readonly ConcurrentDictionary<string, int> _counters = new();
+
+        [ComputeMethod]
+        public virtual async Task<int> Get(string key)
+        {
+            return _counters.GetValueOrDefault(key, 0);
+        }
+
+        [ComputeMethod]
+        public virtual async Task<int> Sum(string key1, string key2)
+        {
+            // Calling other compute methods here builds the dependency graph automatically.
+            // Sum(key1, key2) becomes dependent on Get(key1) and Get(key2).
+            var value1 = await Get(key1);
+            var value2 = await Get(key2);
+            return value1 + value2;
+        }
+
+        public void Increment(string key)
+        {
+            _counters.AddOrUpdate(key, _ => 1, (_, v) => v + 1);
+            using (Invalidation.Begin()) {
+                // Any compute method call inside this block means "invalidate the cached
+                // result for this exact call". Get(key) is invalidated here; because Sum
+                // depends on Get, it is also invalidated automatically.
+                _ = Get(key);
+            }
+        }
+    }
+    ```
+
+    <Tip>
+    Compute methods must be `virtual` so Fusion can intercept them through a generated proxy class. They must also be `async` and return `Task<T>` or `ValueTask<T>`. Forgetting either requirement will cause a runtime exception when the service is resolved.
+    </Tip>
+  </Step>
+
+  <Step title="Register the service with dependency injection">
+    Call `services.AddFusion()` to get the Fusion builder, then register your service with `AddComputeService`. This is similar to `AddSingleton` but also wires up Fusion's interception infrastructure.
+
+    ```csharp
+    // Program.cs (or wherever you configure services)
+    var builder = WebApplication.CreateBuilder(args);
+
+    var fusion = builder.Services.AddFusion();
+    fusion.AddComputeService<CounterService>();
+
+    // For Blazor Server, also add Blazor integration:
+    // builder.Services.AddFusion().AddBlazor();
+    ```
+
+    You can call `AddFusion()` multiple times — it's idempotent, and each call returns the same `FusionBuilder` instance.
+  </Step>
+
+  <Step title="Use the compute service in a Blazor component">
+    Inherit your Blazor component from `ComputedStateComponent<T>`. Override `ComputeState` to call your compute service. Fusion tracks the dependencies of this call and re-renders the component automatically whenever any of them are invalidated.
+
+    ```razor
+    @* Counter.razor *@
+    @inherits ComputedStateComponent<int>
+    @inject CounterService Counters
+
+    <p>Current count: <strong>@State.Value</strong></p>
+    <button @onclick="Increment">Increment</button>
+
+    @code {
+        protected override Task<int> ComputeState(CancellationToken ct)
+            => Counters.Get("default");
+
+        private void Increment()
+        {
+            Counters.Increment("default");
+            // No need to call StateHasChanged() manually.
+            // Invalidating Get("default") triggers ComputeState to re-run,
+            // which updates State.Value and causes the component to re-render.
+        }
+    }
+    ```
+
+    `ComputedStateComponent<T>` exposes a `State` property of type `ComputedState<T>`. `State.Value` always holds the most recently computed result. When `ComputeState` is recomputed, `StateHasChanged()` is called automatically.
+  </Step>
+
+  <Step title="Understand invalidation on write">
+    The `Invalidation.Begin()` block is how you tell Fusion that data has changed. Any compute method called inside that block is not actually executed — instead, its cached result for the given arguments is marked stale.
+
+    ```csharp
+    public void Increment(string key)
+    {
+        // 1. Perform the actual state mutation.
+        _counters.AddOrUpdate(key, _ => 1, (_, v) => v + 1);
+
+        // 2. Invalidate the cached result for Get(key).
+        using (Invalidation.Begin()) {
+            _ = Get(key);
+            // No need to also invalidate Sum(key, ...) explicitly.
+            // Since Sum depends on Get, Fusion invalidates it automatically.
+        }
+    }
+    ```
+
+    Invalidation is always **precise** (only the result for the given arguments is invalidated) and **cascading** (all directly or indirectly dependent computed values are invalidated too). The cascading propagates to all connected clients automatically when you expose services over `ActualLab.Rpc`.
+  </Step>
+</Steps>
+
+## What happens at runtime
+
+When you call `Counters.Get("default")` for the first time, Fusion runs the method body and caches the result in a `Computed<int>` instance keyed by `("default")`. On subsequent calls with the same argument, the cached value is returned immediately — no computation.
+
+When `Increment("default")` runs:
+
+1. The counter dictionary is updated.
+2. `Invalidation.Begin()` marks the `Computed<int>` for `Get("default")` as stale.
+3. Any other computed value that depended on `Get("default")` (such as `Sum("default", "other")`) is also marked stale immediately.
+4. Fusion's `ComputedState<int>` inside your Blazor component detects the invalidation and schedules a re-computation.
+5. `ComputeState` runs again, fetching the fresh value.
+6. `StateHasChanged()` is called and the component re-renders.
+
+All of this happens automatically, with no event handlers, no subjects, and no manual subscriptions.
+
+## Verifying automatic caching
+
+You can observe Fusion's caching behavior directly. If you add a `Console.WriteLine` inside `Get`:
+
+```csharp
+[ComputeMethod]
+public virtual async Task<int> Get(string key)
+{
+    Console.WriteLine($"Get({key}) computing...");
+    return _counters.GetValueOrDefault(key, 0);
+}
+```
+
+You will see that calling `Get("a")` three times in a row prints the message only once. The second and third calls are cache hits resolved without executing the method body.
+
+Similarly, calling `Sum("a", "b")` after calling `Get("a")` will not re-execute `Get("a")` — it uses the already-cached result.
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Core concepts" icon="book" href="/concepts/compute-services">
+    Learn how `Computed<T>`, dependency tracking, and cascading invalidation work in depth.
+  </Card>
+  <Card title="NuGet packages" icon="box" href="/packages">
+    Find the right package combination for your project type and scenario.
+  </Card>
+  <Card title="Blazor components" icon="bolt" href="/blazor/components">
+    Explore `ComputedStateComponent<T>`, `MutableState<T>`, and reactive UI patterns.
+  </Card>
+  <Card title="Distributed & RPC" icon="network-wired" href="/distributed/rpc-overview">
+    Expose Compute Services over the network and propagate invalidations to remote clients.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

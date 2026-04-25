@@ -1,0 +1,243 @@
+---
+title: "UICommander: tracked command execution in Blazor"
+description: "How UICommander wraps commands in UIAction instances, integrates with UpdateDelayer for instant UI feedback, and tracks running operations."
+---
+
+Every interactive Blazor app needs a way to execute commands — creating records, updating state, deleting items — and to give the user immediate feedback when those commands complete. `UICommander` bridges Blazor UI interactions with Fusion's command pipeline by wrapping every command execution in a tracked `UIAction`, notifying `UIActionTracker`, and signalling the `UpdateDelayer` to temporarily drop its wait time to zero so components re-render instantly after the user acts.
+
+<Note>
+`UICommander` and `UIActionTracker` are optional components. You can replace them with your own abstractions if you prefer a different approach to command execution and UI responsiveness. The default implementations provide a well-tested pattern, but Fusion does not require them.
+</Note>
+
+## Required packages
+
+`UICommander` and `UIActionTracker` are part of `ActualLab.Fusion.Blazor` and are registered automatically when you call `AddBlazor()`:
+
+```csharp
+services.AddFusion().AddBlazor();
+```
+
+## What is UICommander?
+
+`UICommander` is a thin wrapper around `ICommander` that adds two capabilities:
+
+1. **Tracking** — every command started through `UICommander` is registered with `UIActionTracker`, which keeps a live count of running commands and records the most recent result.
+2. **Instant UI updates** — when `UpdateDelayer` (rather than `FixedDelayer`) is used as `IUpdateDelayer`, it monitors `UIActionTracker` and resets update delays to zero while commands are running and for a short window after they complete.
+
+The net effect is that components re-render immediately after user-triggered commands, while still batching background updates from other users on a configurable delay.
+
+## Executing commands
+
+### The three execution methods
+
+| Method | Returns | Error behaviour |
+|--------|---------|-----------------|
+| `Call<TResult>(command)` | `Task<TResult>` | Throws on failure |
+| `Run<TResult>(command)` | `Task<UIActionResult<TResult>>` | Captures error in result |
+| `Start<TResult>(command)` | `UIAction<TResult>` | Returns immediately; errors in tracker |
+
+**Use `Call`** when a thrown exception is the natural error path.  
+**Use `Run`** when you want to inspect or display errors inline.  
+**Use `Start`** for fire-and-forget scenarios where the result is tracked centrally via `UIActionTracker.LastResult`.
+
+### Button-click example
+
+```razor
+@inherits ComputedStateComponent<TodoItem?>
+@* UICommander is available as a protected property on CircuitHubComponentBase *@
+
+@if (State.HasValue && State.Value is { } item) {
+    <button @onclick="InvertDone">
+        @(item.IsDone ? "Undo" : "Done")
+    </button>
+    <button @onclick="Remove">Delete</button>
+}
+
+@code {
+    [Parameter] public string ItemId { get; set; } = "";
+
+    protected override Task<TodoItem?> ComputeState(CancellationToken ct)
+        => TodoService.Get(Session, ItemId, ct);
+
+    private Task InvertDone()
+    {
+        var item = State.LastNonErrorValue! with { IsDone = !State.LastNonErrorValue!.IsDone };
+        return UICommander.Run(new Todos_AddOrUpdate(Session, item));
+    }
+
+    private Task Remove()
+        => UICommander.Run(new Todos_Remove(Session, ItemId));
+}
+```
+
+### Handling command results and errors
+
+```razor
+@code {
+    private string? _errorMessage;
+
+    private async Task SaveAsync()
+    {
+        var result = await UICommander.Run(new SaveCommand(Session, FormData));
+
+        if (result.Error != null) {
+            _errorMessage = result.Error.Message;
+            StateHasChanged();
+        }
+    }
+}
+```
+
+### Fire-and-forget with Call
+
+```razor
+@code {
+    private async Task OnSaveClick()
+    {
+        try {
+            await UICommander.Call(new SaveCommand(Session, FormData));
+        }
+        catch (Exception ex) {
+            Logger.LogError(ex, "Save failed");
+        }
+    }
+}
+```
+
+## UIAction&lt;T&gt;
+
+`UIAction<T>` is the strongly-typed record that wraps a single command execution. It is created by `UICommander.Start(command)` and also produced internally by `Run` and `Call`.
+
+Key members you may use from `UIActionTracker`:
+
+- **`UIActionTracker.LastAction`** — the most recent `UIAction?` (as `AsyncState<UIAction?>`)
+- **`UIActionTracker.LastResult`** — the most recent `IUIActionResult?` (as `AsyncState<IUIActionResult?>`)
+
+## UIActionTracker
+
+`UIActionTracker` monitors all commands executed through `UICommander`:
+
+| Member | Description |
+|--------|-------------|
+| `RunningActionCount` | Number of currently executing commands |
+| `LastAction` | The most recent started action (`AsyncState<UIAction?>`) |
+| `LastResult` | The most recent completed result (`AsyncState<IUIActionResult?>`) |
+| `AreInstantUpdatesEnabled()` | Returns `true` if commands are running or completed recently |
+| `WhenInstantUpdatesEnabled()` | Task that completes when instant updates should begin |
+
+### Configuration
+
+```csharp
+services.AddScoped(_ => new UIActionTracker(
+    new UIActionTracker.Options {
+        // How long after completion to keep instant updates enabled (default: 300ms)
+        InstantUpdatePeriod = TimeSpan.FromMilliseconds(300),
+    },
+    services));
+```
+
+## UpdateDelayer vs FixedDelayer
+
+The `IUpdateDelayer` abstraction controls how long `ComputedState<T>` waits before recomputing after invalidation. Two implementations ship with Fusion:
+
+### FixedDelayer
+
+Always waits for the configured interval, regardless of user activity. Best for Blazor Server apps where all clients share the same server and near-instant server-to-client propagation is acceptable:
+
+```csharp
+// Waits the minimum delay (~32 ms) before each update
+services.AddScoped<IUpdateDelayer>(_ => FixedDelayer.MinDelay);
+```
+
+### UpdateDelayer
+
+Integrates with `UIActionTracker` for responsive, activity-aware updates. Recommended for WebAssembly and hybrid apps:
+
+```csharp
+// Normally waits 250ms; drops to ~32ms while a user command is in flight
+services.AddScoped<IUpdateDelayer>(c => new UpdateDelayer(c.UIActionTracker(), 0.25));
+```
+
+Behaviour at runtime:
+
+| Situation | Wait before recompute |
+|-----------|-----------------------|
+| No recent commands | Full configured delay (e.g. 250 ms) |
+| Command currently running | Minimum delay (~32 ms) |
+| Command completed within `InstantUpdatePeriod` (300 ms by default) | Minimum delay (~32 ms) |
+
+This pattern makes the UI feel snappy after user interactions while remaining efficient when only observing changes from other sources.
+
+## CircuitHub — the scoped service cache
+
+`CircuitHub` is the scoped service that `CircuitHubComponentBase` (and all components that inherit from it) relies on. It caches frequently used services for a single Blazor circuit so they are resolved only once per circuit lifetime.
+
+### Key properties
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `Services` | `IServiceProvider` | The scoped service provider |
+| `StateFactory` | `StateFactory` | Creates `IState<T>` instances |
+| `UICommander` | `UICommander` | Command execution wrapper |
+| `Commander` | `ICommander` | Underlying CommandR commander |
+| `Session` | `Session` | Current user session |
+| `SessionResolver` | `ISessionResolver` | Resolves the current session |
+| `Nav` | `NavigationManager` | Blazor navigation manager |
+| `JS` | `IJSRuntime` | JavaScript interop runtime |
+| `IsPrerendering` | `bool` | True when server-side prerendering is active |
+| `IsInteractive` | `bool` | True once the circuit is interactive |
+| `Dispatcher` | `Dispatcher` | Blazor dispatcher for safe UI-thread calls |
+
+### Accessing CircuitHub in a component
+
+Any component that inherits from `CircuitHubComponentBase` (or any deeper class like `ComputedStateComponent<T>`) has `CircuitHub` available directly:
+
+```razor
+@inherits CircuitHubComponentBase
+
+@code {
+    protected override void OnInitialized()
+    {
+        var session   = Session;        // CircuitHub.Session
+        var commander = UICommander;    // CircuitHub.UICommander
+        var nav       = Nav;            // CircuitHub.Nav
+        var js        = JS;             // CircuitHub.JS
+
+        if (CircuitHub.IsPrerendering) {
+            // Skip expensive operations during prerender
+        }
+    }
+}
+```
+
+<Note>
+`CircuitHub` is **scoped** to a single Blazor circuit. It is disposed automatically when the circuit ends — on server disconnect, page close, or navigation away from an interactive page.
+</Note>
+
+## DI registration summary
+
+| Service | Lifetime | Description |
+|---------|----------|-------------|
+| `CircuitHub` | Scoped | Central scoped service hub for a circuit |
+| `UICommander` | Scoped | Command execution wrapper |
+| `UIActionTracker` | Scoped | Tracks running and completed UI actions |
+| `UIActionFailureTracker` | Scoped | Tracks failed UI actions |
+
+All of the above are registered by `fusion.AddBlazor()`.
+
+## What's next
+
+<CardGroup cols={2}>
+  <Card title="Blazor components" href="/blazor/components">
+    Build real-time components with ComputedStateComponent&lt;T&gt;.
+  </Card>
+  <Card title="Authentication" href="/blazor/authentication">
+    Sign users in and out from Blazor components with ClientAuthHelper.
+  </Card>
+  <Card title="Operations Framework" href="/distributed/operations-framework">
+    Understand the command pipeline that UICommander builds on.
+  </Card>
+  <Card title="Compute Service Clients" href="/distributed/compute-service-clients">
+    Connect WebAssembly clients to server-side Compute Services.
+  </Card>
+</CardGroup>

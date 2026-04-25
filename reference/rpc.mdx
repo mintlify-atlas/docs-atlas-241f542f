@@ -1,0 +1,292 @@
+---
+title: "ActualLab.Rpc API reference"
+description: "Reference for all public types in ActualLab.Rpc: RpcHub, RpcPeer, RpcStream<T>, service descriptors, configuration, and the RpcBuilder DI setup."
+---
+
+`ActualLab.Rpc` is a high-performance WebSocket-based RPC framework for .NET. It is the network transport layer that powers Fusion's Compute Service Clients — enabling client-side `Computed<T>` replicas that mirror and auto-invalidate alongside their server-side counterparts. ActualLab.Rpc can also be used standalone for high-throughput RPC without any Fusion compute features.
+
+**NuGet packages:**
+- [`ActualLab.Rpc`](https://www.nuget.org/packages/ActualLab.Rpc/) — client, WebSocket transport, service clients
+- [`ActualLab.Rpc.Server`](https://www.nuget.org/packages/ActualLab.Rpc.Server/) — ASP.NET Core server-side hosting
+
+<Tip>
+  ActualLab.Rpc achieves ~20 million cached calls/second in Compute Service Client scenarios and ~600–2,000x higher throughput than SignalR or gRPC for invalidation-aware calls. See [performance docs](/advanced/performance) for benchmark details.
+</Tip>
+
+---
+
+## Core types
+
+<ResponseField name="IRpcService" type="interface">
+  Marker interface for services that can be exposed over RPC. Implement it on your shared service interfaces. The source generator detects it to generate the necessary proxy code.
+
+  ```csharp
+  public interface ICounterService : IRpcService
+  {
+      Task<int> Get(string key, CancellationToken ct = default);
+      Task<RpcNoWait> Increment(string key, CancellationToken ct = default);
+  }
+  ```
+</ResponseField>
+
+<ResponseField name="RpcHub" type="class">
+  The central coordinator for all RPC activity in a process. Manages peer registration, service routing, configuration, and the serialization format negotiation. Registered as a DI singleton.
+
+  | Property | Type | Description |
+  |----------|------|-------------|
+  | `ServiceRegistry` | `RpcServiceRegistry` | All registered RPC services. |
+  | `Configuration` | `RpcConfiguration` | Builder-time service configuration. |
+  | `Limits` | `RpcLimits` | Connection and keep-alive limits. |
+  | `SystemClock` | `MomentClock` | Clock used for keep-alive tracking. |
+  | `DefaultPeerRef` | `RpcPeerRef` | The default peer reference (usually server-side). |
+</ResponseField>
+
+<ResponseField name="RpcPeer" type="class">
+  Represents one side of a bidirectional RPC channel. Handles serialization, connection lifecycle, inbound/outbound call tracking, and keep-alive. Subclassed by `RpcClientPeer` and `RpcServerPeer`.
+
+  | Member | Description |
+  |--------|-------------|
+  | `Hub` | Parent `RpcHub`. |
+  | `Ref` | `RpcPeerRef` identifying this peer. |
+  | `ConnectionState` | Current connection state (`AsyncState<RpcPeerConnectionState>`). |
+  | `WhenConnected(ct)` | Awaits until the peer has a live connection. |
+  | `WhenDisconnected` | Task that completes when the peer disconnects. |
+  | `WhenConnectedOrReroute(ct)` | Like `WhenConnected`, but surfaces reroute exceptions. |
+</ResponseField>
+
+<ResponseField name="RpcClientPeer" type="class">
+  A `RpcPeer` that initiates outbound connections and reconnects automatically on disconnect. Created by `RpcWebSocketClient` and registered via `RpcBuilder`. Managed by the DI container.
+</ResponseField>
+
+<ResponseField name="RpcServerPeer" type="class">
+  A `RpcPeer` created server-side for each accepted WebSocket connection. Manages the inbound call lifecycle and shared object tracking for streams.
+</ResponseField>
+
+<ResponseField name="RpcConnection" type="class">
+  Wraps the low-level transport (a `Channel<ImmutableArray<byte>>` pair) and associated properties for a single live connection. Obtained from `RpcWebSocketClient.Connect(...)` or `RpcWebSocketServer` on accept.
+</ResponseField>
+
+<ResponseField name="RpcClient" type="class">
+  Establishes `RpcConnection` instances to remote peers. `RpcWebSocketClient` is the primary concrete implementation.
+</ResponseField>
+
+<ResponseField name="RpcWebSocketClient" type="class">
+  Connects to an `ActualLab.Rpc` server over WebSocket. Configured via `rpc.AddWebSocketClient(url)`. Handles handshaking, format negotiation, and reconnection.
+
+  ```csharp
+  rpc.AddWebSocketClient("https://api.example.com/");
+  ```
+</ResponseField>
+
+---
+
+## Streams
+
+<ResponseField name="RpcStream<T>" type="class">
+  A typed RPC stream for bidirectional data delivery. Service methods return `Task<RpcStream<T>>` (server-to-client) or accept `RpcStream<T>` as a parameter (client-to-server). Features:
+
+  - **Batched delivery** — items are grouped into batches (`BatchSize`, default 64, range 1–1024) to reduce frame overhead.
+  - **Reconnection** — `AllowReconnect = true` (default) means the stream survives peer reconnects by replaying unacknowledged items.
+  - **Real-time mode** — `IsRealTime = true` enables skip-to-keyframe semantics: on reconnect, the receiver jumps to the next item where `CanSkipTo` is true, discarding stale buffered data.
+  - **Cancellation** — pass an `AbortSignal`-compatible factory to release resources (microphone, camera) promptly on disconnect.
+
+  ```csharp
+  // Server method
+  public async Task<RpcStream<int>> GetCounts(CancellationToken ct = default)
+  {
+      return RpcStream.New(Generate(ct));
+
+      async IAsyncEnumerable<int> Generate([EnumeratorCancellation] CancellationToken token)
+      {
+          for (var i = 0; ; i++) {
+              yield return i;
+              await Task.Delay(100, token);
+          }
+      }
+  }
+
+  // Client usage
+  var stream = await service.GetCounts();
+  await foreach (var count in stream)
+      Console.WriteLine(count);
+  ```
+</ResponseField>
+
+---
+
+## Service and method descriptors
+
+<ResponseField name="RpcServiceRegistry" type="class">
+  Singleton registry of all `RpcServiceDef` instances. Resolved from DI via `rpcHub.ServiceRegistry`. Use `registry.Get<TService>()` to look up a service definition.
+</ResponseField>
+
+<ResponseField name="RpcServiceDef" type="class">
+  Describes a registered RPC service: its interface type, service mode (`Local`, `Server`, `Client`, `Distributed`), and the `RpcMethodDef` collection for each method.
+
+  | Property | Description |
+  |----------|-------------|
+  | `Type` | The service interface type. |
+  | `Name` | Registered service name (defaults to interface name). |
+  | `Mode` | `RpcServiceMode` for this service. |
+  | `Methods` | Dictionary of `RpcMethodDef` by method name. |
+</ResponseField>
+
+<ResponseField name="RpcMethodDef" type="class">
+  Describes a single RPC method: wire name, parameter types, return type, timeout configuration, serialization strategy, and whether it is a compute method or no-wait call.
+
+  | Property | Description |
+  |----------|-------------|
+  | `Name` | Wire name used in RPC messages. |
+  | `Kind` | `Regular`, `NoWait`, `ComputeMethod`. |
+  | `CallTimeouts` | Per-method `RpcCallTimeouts`. |
+  | `Serializer` | `RpcArgumentSerializer` instance. |
+  | `RemoteExecutionMode` | `RpcRemoteExecutionMode` flags (wait, reconnect, resend). |
+</ResponseField>
+
+---
+
+## Attributes
+
+<ResponseField name="[RpcMethod]" type="attribute">
+  Overrides per-method RPC configuration on a service interface method.
+
+  | Property | Description |
+  |----------|-------------|
+  | `Name` | Custom wire name (overrides method name). |
+  | `ConnectTimeout` | Timeout waiting for a connection before the call fails. |
+  | `RunTimeout` | Timeout for the method to complete after starting. |
+  | `DelayTimeout` | Timeout after which a "delayed call" warning is logged. |
+  | `DelayAction` | Action on timeout: `Log`, `Abort`, `LogAndAbort`, `Resend`, `LogAndResend`. |
+  | `RemoteExecutionMode` | `RpcRemoteExecutionMode` flags overriding the default. |
+</ResponseField>
+
+<ResponseField name="[LegacyName]" type="attribute">
+  Maps an old RPC method name to the current method for backward-compatible renames. Specify `MaxVersion` to stop accepting the old name once all clients have upgraded.
+
+  ```csharp
+  [LegacyName("OldMethodName", MaxVersion = "12.0")]
+  public Task<string> NewMethodName(CancellationToken ct = default);
+  ```
+</ResponseField>
+
+---
+
+## Configuration types
+
+<ResponseField name="RpcBuilder" type="struct">
+  Fluent builder returned by `services.AddRpc()` (or `fusionBuilder.Rpc`). Registers services, clients, and transport configuration.
+
+  ```csharp
+  var rpc = services.AddRpc();
+  rpc.AddWebSocketClient("https://api.example.com/");
+  rpc.AddService<IMyService>();         // register as server service
+  rpc.AddClient<IMyService>();          // register as client proxy
+  ```
+
+  | Method | Description |
+  |--------|-------------|
+  | `AddWebSocketClient(url)` | Register the WebSocket client pointing at `url`. |
+  | `AddService<T>()` | Expose a service type for inbound RPC calls. |
+  | `AddClient<T>()` | Create a client-side proxy for an interface. |
+  | `AddServer<TInterface, TImpl>()` | Register both a service and its server-side implementation. |
+</ResponseField>
+
+<ResponseField name="RpcConfiguration" type="class">
+  Holds all builder-time service registrations and the default `RpcServiceMode`. Resolved from DI via `rpcHub.Configuration`.
+</ResponseField>
+
+<ResponseField name="RpcLimits" type="record">
+  Controls connection-level timeouts and keep-alive behavior.
+
+  | Property | Default | Description |
+  |----------|---------|-------------|
+  | `ConnectTimeout` | 60s | Max time to wait for a connection to establish. |
+  | `HandshakeTimeout` | 10s | Max time for handshake to complete after connect. |
+  | `KeepAliveTimeout` | 55s | Disconnect if no keep-alive received within this window. |
+  | `KeepAliveInterval` | 25s | How often to send keep-alive pings. |
+  | `PrematureDisconnectTimeout` | 1s | Minimum connection duration before counting as a reconnect attempt. |
+</ResponseField>
+
+<ResponseField name="RpcCallTimeouts" type="record">
+  Per-call timeout configuration. Applied at the method level via `[RpcMethod]` or globally via `RpcConfiguration`.
+
+  | Property | Default | Description |
+  |----------|---------|-------------|
+  | `ConnectTimeout` | 60s | Max time to wait for a connection before the call fails. |
+  | `RunTimeout` | 300s | Max time for the call to complete after starting. |
+  | `DelayTimeout` | 10s | Delay before a "slow call" warning is emitted. |
+</ResponseField>
+
+<ResponseField name="RpcServiceMode" type="enum">
+  Controls how a service is registered and routed.
+
+  | Value | Description |
+  |-------|-------------|
+  | `Local` | Service is resolved from DI only; never routed over RPC. |
+  | `Server` | Service is exposed over RPC for remote clients. |
+  | `Client` | Service is a client-side proxy that routes calls over RPC. |
+  | `Distributed` | Service auto-routes between local and remote based on the call site. |
+</ResponseField>
+
+<ResponseField name="RpcRemoteExecutionMode" type="[Flags] enum">
+  Per-method flags controlling remote call behavior when the peer is not connected.
+
+  | Flag | Description |
+  |------|-------------|
+  | `AwaitForConnection` | Wait for a connection before making the call (default). |
+  | `AllowReconnect` | Reconnect to the same peer if disconnected mid-call. |
+  | `AllowResend` | Resend the call on reconnect if the server didn't acknowledge it. |
+</ResponseField>
+
+---
+
+## Server types
+
+<ResponseField name="RpcWebSocketServer" type="class">
+  Accepts WebSocket connections from `ActualLab.Rpc` clients in an ASP.NET Core application. Register via `fusion.AddWebServer()` and map the endpoint with `app.MapRpcWebSocketServer()`.
+
+  ```csharp
+  // Program.cs
+  var fusion = builder.Services.AddFusion(RpcServiceMode.Server);
+  fusion.AddWebServer();
+
+  var app = builder.Build();
+  app.UseWebSockets();
+  app.MapRpcWebSocketServer(); // maps "/rpc/ws" by default
+  await app.RunAsync();
+  ```
+</ResponseField>
+
+---
+
+## Serialization formats
+
+ActualLab.Rpc supports multiple wire formats negotiated during handshake:
+
+| Format ID | Library | Notes |
+|-----------|---------|-------|
+| `json5` | System.Text.Json | Human-readable, default for debugging. |
+| `njson5` | Newtonsoft.Json | JSON.NET variant. |
+| `msgpack6` | MessagePack-CSharp | Default binary format. |
+| `msgpack6c` | MessagePack-CSharp | Compact variant (method name hashing). |
+| `mempack6` | MemoryPack | High-performance binary format. |
+| `nmsgpack6` | Nerdbank.MessagePack | Alternative binary format; wire-compatible with `msgpack6`. |
+
+<Tip>
+  Register `nmsgpack6` / `nmsgpack6c` formats by calling `RpcNerdbankSerializationFormat.Register()` at startup after adding the `ActualLab.Serialization.NerdbankMessagePack` NuGet package.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="RPC overview" href="/distributed/rpc-overview">
+    Conceptual overview of ActualLab.Rpc and how it relates to Fusion.
+  </Card>
+  <Card title="Compute service clients" href="/distributed/compute-service-clients">
+    How Compute Service Clients use RPC for distributed invalidation.
+  </Card>
+  <Card title="Operations Framework" href="/distributed/operations-framework">
+    Multi-host invalidation and operation logging built on RPC.
+  </Card>
+  <Card title="Performance" href="/advanced/performance">
+    Benchmark results and tuning guidance.
+  </Card>
+</CardGroup>

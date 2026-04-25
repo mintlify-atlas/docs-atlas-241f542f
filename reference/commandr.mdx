@@ -1,0 +1,302 @@
+---
+title: "ActualLab.CommandR API reference"
+description: "Reference for CommandR's CQRS command pipeline: ICommand<T>, ICommander, CommandContext, handlers, filters, and the Operations Framework integration."
+---
+
+`ActualLab.CommandR` is a CQRS-style command handling library that powers Fusion's distributed command execution and multi-host invalidation. Unlike MediatR, CommandR supports convention-based handlers with `[CommandHandler]` attributes, an `HttpContext`-like `CommandContext` for pipeline state, and seamless integration with Fusion's Operations Framework for transactional, cross-host consistent writes.
+
+**NuGet package:** [`ActualLab.CommandR`](https://www.nuget.org/packages/ActualLab.CommandR/)
+
+<Note>
+  If you are already using `ActualLab.Fusion`, CommandR is included — you do not need to reference it separately. You only need a direct reference when using CommandR standalone without Fusion.
+</Note>
+
+---
+
+## Core types
+
+<ResponseField name="ICommand<TResult>" type="interface">
+  The base interface for all commands. `TResult` is the type returned when the command completes. Use `Unit` for commands with no result.
+
+  ```csharp
+  // Command with a result
+  public record CreateTodo(string Title) : ICommand<Todo>;
+
+  // Command with no result
+  public record DeleteTodo(long Id) : ICommand<Unit>;
+  ```
+</ResponseField>
+
+<ResponseField name="ICommander" type="interface">
+  The main entry point for executing commands. Dispatches a command through the registered handler chain and returns the result.
+
+  | Method | Returns | Description |
+  |--------|---------|-------------|
+  | `Call(command, ct)` | `Task<TResult>` | Execute command; throws on error. |
+  | `Run(command, ct)` | `Task<CommandContext>` | Execute command; never throws; context has error info. |
+  | `Start(command, ct)` | `CommandContext` | Fire-and-forget; returns immediately. |
+
+  All methods accept an optional `bool isolate` parameter. When `true`, the command runs in a fresh `ExecutionContext` with no inherited async locals.
+
+  ```csharp
+  var commander = services.Commander(); // == services.GetRequiredService<ICommander>()
+  var todo = await commander.Call(new CreateTodo("Buy milk"));
+  ```
+</ResponseField>
+
+<ResponseField name="CommandContext / CommandContext<T>" type="class">
+  An `HttpContext`-like object tracking execution state within the pipeline. Each command invocation gets its own context; nested commands share the same `IServiceScope` but have separate contexts linked via `OuterContext`.
+
+  | Property | Type | Description |
+  |----------|------|-------------|
+  | `Commander` | `ICommander` | The executing commander. |
+  | `UntypedCommand` | `ICommand` | The command being executed. |
+  | `Items` | `OptionSet` | Arbitrary key-value data for the duration of this command. |
+  | `OuterContext` | `CommandContext?` | Parent context for nested commands. |
+  | `OutermostContext` | `CommandContext` | Root context; use its `Items` to share data across nested calls. |
+  | `ServiceScope` | `IServiceScope` | Scoped DI container for this command execution. |
+  | `IsCompleted` | `bool` | True when the command has finished. |
+
+  ```csharp
+  // Access inside a handler
+  var context = CommandContext.GetCurrent();
+  var depth = (int)(context.Items["Depth"] ?? 0);
+  context.Items["Depth"] = depth + 1;
+  ```
+</ResponseField>
+
+<ResponseField name="CommandHandler" type="record">
+  A descriptor for a single handler or filter in the execution pipeline. Each `CommandHandler` has a `Priority` (higher runs first), an `IsFilter` flag, and a reference to the handler method.
+</ResponseField>
+
+---
+
+## Attributes
+
+<ResponseField name="[CommandHandler]" type="attribute">
+  Marks a method on an `ICommandService` class as a command handler. The method must be `public virtual` and accept the command type as its first argument.
+
+  ```csharp
+  public class TodoService : ICommandService
+  {
+      [CommandHandler]
+      public virtual async Task<Todo> OnCreate(
+          CreateTodo command,
+          CancellationToken ct = default)
+      {
+          // Implementation
+          var todo = new Todo { Title = command.Title };
+          await dbContext.Todos.AddAsync(todo, ct);
+          return todo;
+      }
+  }
+  ```
+
+  | Property | Default | Description |
+  |----------|---------|-------------|
+  | `Priority` | 0 | Execution order — higher runs first. |
+  | `IsFilter` | false | When true, must call `context.InvokeRemainingHandlers(ct)` to continue. |
+</ResponseField>
+
+<ResponseField name="[CommandFilter]" type="attribute">
+  Shorthand for `[CommandHandler(IsFilter = true)]`. Use for pipeline behaviors that wrap subsequent handlers (logging, transactions, error handling).
+</ResponseField>
+
+---
+
+## Pipeline types
+
+<ResponseField name="CommandHandlerChain" type="class">
+  The ordered list of handlers and filters resolved for a specific command type. Built lazily from the `CommandHandlerRegistry` and cached. You do not construct this directly.
+</ResponseField>
+
+<ResponseField name="CommandHandlerFilter" type="class">
+  A predicate applied at registry resolution time to include or exclude handlers from a chain. Use to conditionally enable handlers based on environment or feature flags.
+</ResponseField>
+
+<ResponseField name="CommandHandlerRegistry" type="class">
+  Singleton that discovers and stores all handlers registered in DI. Resolves from DI via `services.GetRequiredService<CommandHandlerRegistry>()`. Inspects `ICommandService` implementations and `ICommandHandler<T>` registrations.
+</ResponseField>
+
+---
+
+## Command services
+
+`ICommandService` is the most powerful way to define handlers. Command services are registered as DI singletons and their handler methods are intercepted by a proxy that enforces the pipeline rule: handler methods can **only** be invoked via `ICommander.Call()`.
+
+```csharp
+public class OrderService : ICommandService
+{
+    // Final handler
+    [CommandHandler]
+    public virtual async Task<Order> OnCreate(CreateOrder command, CancellationToken ct)
+    {
+        // ...
+    }
+
+    // Pipeline filter for ALL commands (ICommand catches everything)
+    [CommandHandler(Priority = 100, IsFilter = true)]
+    protected virtual async Task TraceAll(ICommand command, CancellationToken ct)
+    {
+        var context = CommandContext.GetCurrent();
+        using var activity = Tracer.StartActivity(command.GetType().Name);
+        await context.InvokeRemainingHandlers(ct);
+    }
+}
+
+// Registration
+commanderBuilder.AddService<OrderService>();
+```
+
+<Warning>
+  Direct calls to methods annotated with `[CommandHandler]` on a command service proxy throw `NotSupportedException`. Always use `commander.Call(new CreateOrder(...))`.
+</Warning>
+
+---
+
+## Filter pattern
+
+Filters wrap subsequent handlers like ASP.NET Core middleware. They must call `context.InvokeRemainingHandlers(ct)` to pass control forward.
+
+```csharp
+[CommandHandler(Priority = 50, IsFilter = true)]
+protected virtual async Task LoggingFilter(ICommand command, CancellationToken ct)
+{
+    var context = CommandContext.GetCurrent();
+    var sw = Stopwatch.StartNew();
+    try {
+        await context.InvokeRemainingHandlers(ct);
+        logger.LogInformation("{Command} completed in {Elapsed}ms",
+            command.GetType().Name, sw.ElapsedMilliseconds);
+    }
+    catch (Exception ex) {
+        logger.LogError(ex, "{Command} failed", command.GetType().Name);
+        throw;
+    }
+}
+```
+
+---
+
+## Operations Framework integration
+
+The following types are used internally by Fusion's [Operations Framework](/distributed/operations-framework) but may be useful when building custom operation-aware handlers.
+
+<ResponseField name="Operation" type="class">
+  A recorded operation — the complete history of a command execution including its inputs and the events it produced. Persisted to the database by `DbOperationScope<TDbContext>` and replicated to other hosts for cache invalidation.
+
+  | Property | Description |
+  |----------|-------------|
+  | `Id` | Unique operation identifier. |
+  | `AgentId` | Host that executed the operation. |
+  | `StartTime` | When the operation started. |
+  | `CommitTime` | When the operation was committed. |
+  | `Command` | The serialized command. |
+  | `Items` | Typed property bag for custom data. |
+  | `Events` | List of `OperationEvent` instances produced. |
+</ResponseField>
+
+<ResponseField name="OperationEvent" type="class">
+  An event recorded during an operation for eventual consistency. After commit, the Operations Framework dispatches these events to all interested handlers — potentially on a delay controlled by `DelayUntil`.
+</ResponseField>
+
+<ResponseField name="IOperationScope" type="interface">
+  Manages the operation lifecycle within a command handler. Provides methods to mark the operation as completed, store custom items, and add events. Implemented by `DbOperationScope<TDbContext>`.
+</ResponseField>
+
+<ResponseField name="NestedOperation" type="record">
+  Represents a nested command executed within the scope of a parent operation. Carries its own command and items, allowing the parent operation log to reconstruct the full execution tree.
+</ResponseField>
+
+---
+
+## Configuration
+
+<ResponseField name="CommanderBuilder" type="struct">
+  Fluent builder for registering CommandR services in DI. Returned by `services.AddCommander()`.
+
+  ```csharp
+  var commander = services.AddCommander();
+
+  // Register a command service (auto-registered as singleton, proxy-wrapped)
+  commander.AddService<OrderService>();
+
+  // Register handlers from a non-service class
+  commander.AddHandlers<MyHandlers>();
+
+  // Add a handler filter
+  commander.AddFilter<MyFilter>();
+  ```
+</ResponseField>
+
+<ResponseField name="ICommandService" type="interface">
+  Tagging interface for command service proxies. Implement on your service classes to enable `[CommandHandler]` method interception. Note: `IComputeService` extends `ICommandService`, so all compute services are automatically command services.
+</ResponseField>
+
+<ResponseField name="IEventCommand" type="interface">
+  Marks a command as an event that can be dispatched to multiple handler chains. Used by the Operations Framework to broadcast `OperationEvent` instances after a committed operation.
+</ResponseField>
+
+---
+
+## Local commands
+
+`ILocalCommand` is a self-executing command — it carries its own `Run` logic rather than delegating to a registered handler. Use for ad-hoc work that should flow through the pipeline for logging, tracing, and filter benefits without requiring a dedicated command class.
+
+```csharp
+// Void lambda
+await commander.Call(LocalCommand.New(() => Console.WriteLine("Cleanup complete")));
+
+// Async with cancellation token
+await commander.Call(LocalCommand.New(async ct => await PerformMaintenance(ct)));
+
+// Returns a value
+var count = await commander.Call(LocalCommand.New<int>(() => 42));
+```
+
+---
+
+## Full example
+
+```csharp
+// 1. Define command and handler
+public record AddItem(string Name, int Quantity) : ICommand<InventoryItem>;
+
+public class InventoryService : ICommandService
+{
+    private readonly List<InventoryItem> _items = new();
+
+    [CommandHandler]
+    public virtual Task<InventoryItem> OnAdd(AddItem cmd, CancellationToken ct)
+    {
+        var item = new InventoryItem(cmd.Name, cmd.Quantity);
+        _items.Add(item);
+        return Task.FromResult(item);
+    }
+}
+
+// 2. Register
+var services = new ServiceCollection();
+services.AddCommander().AddService<InventoryService>();
+var sp = services.BuildServiceProvider();
+
+// 3. Execute
+var commander = sp.Commander();
+var item = await commander.Call(new AddItem("Widget", 100));
+Console.WriteLine($"Created: {item.Name} x{item.Quantity}");
+```
+
+<CardGroup cols={2}>
+  <Card title="Operations Framework" href="/distributed/operations-framework">
+    How CommandR integrates with multi-host invalidation.
+  </Card>
+  <Card title="Compute services" href="/concepts/compute-services">
+    How IComputeService extends ICommandService.
+  </Card>
+  <Card title="Entity Framework integration" href="/advanced/entity-framework">
+    DbOperationScope and transactional command handling.
+  </Card>
+  <Card title="Fusion API reference" href="/reference/fusion">
+    FusionBuilder and compute service registration.
+  </Card>
+</CardGroup>

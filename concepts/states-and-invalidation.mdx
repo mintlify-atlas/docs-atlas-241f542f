@@ -1,0 +1,421 @@
+---
+title: "States, invalidation, and the update lifecycle"
+description: How IState<T>, ComputedState<T>, and MutableState<T> work, how to perform invalidation, and how update delays control recomputation timing
+---
+
+`Computed<T>` instances are immutable snapshots — they capture a result at a point in time and stay frozen until invalidated. States are the bridge that turns those snapshots into a **live, continuously-updated view** of your data. A state always points to the most recent `Computed<T>` for its computation, fires events when values change, and — for `ComputedState<T>` — drives an automatic recomputation loop so that your UI or downstream logic is always looking at fresh data without writing any polling code.
+
+## `IState<T>` — the reactive state abstraction
+
+All state types implement `IState<T>`:
+
+```csharp
+public interface IState<T> : IState, IResult<T>
+{
+    Computed<T> Computed { get; }        // The most recent Computed<T>
+    T Value { get; }                      // Shortcut for Computed.Value
+    T LastNonErrorValue { get; }          // Last successful value — stable during errors
+
+    event Action<State, StateEventKind>? Invalidated;
+    event Action<State, StateEventKind>? Updating;
+    event Action<State, StateEventKind>? Updated;
+}
+```
+
+The key guarantee: `state.Computed` always points to the **most recent** `Computed<T>`, and is replaced atomically each time a new version is computed.
+
+### `Snapshot` for consistent reads
+
+If you need to read multiple properties of a state atomically — without risking a race between reads — use `state.Snapshot`:
+
+```csharp
+var snapshot = state.Snapshot;
+// snapshot.Computed, snapshot.LastNonErrorComputed, snapshot.IsInitial
+// are all captured at the same instant and are mutually consistent
+bool hasValue   = snapshot.Computed.HasValue;
+T    lastGood   = snapshot.LastNonErrorComputed.Value;
+bool isInitial  = snapshot.IsInitial;
+```
+
+Without `Snapshot`, reading `state.HasValue` and then `state.Value` in two separate reads risks a state update between the two.
+
+### `LastNonErrorValue` — resilient data binding
+
+When a state transitions into an error state (e.g., a network failure), `state.Value` throws and `state.LastNonErrorValue` still returns the previous good value. This is invaluable in UIs: you can bind to `LastNonErrorValue` to keep showing data while displaying the new error separately:
+
+```csharp
+state.Updated += (s, _) => {
+    if (s.HasError)
+        ShowError(s.Error, previousData: s.LastNonErrorValue);
+    else
+        ShowData(s.Value);
+};
+```
+
+## `MutableState<T>` — a reactive variable
+
+`MutableState<T>` wraps a single value in a `Computed<T>` envelope, acting as a reactive variable. Setting the value invalidates the previous `Computed<T>` and immediately creates a fresh consistent one. Any compute method that reads from a `MutableState<T>` will be invalidated whenever the state value changes.
+
+### Creating a `MutableState<T>`
+
+Use `StateFactory` (obtained from DI) to create states:
+
+```csharp
+var stateFactory = services.StateFactory(); // services.GetRequiredService<StateFactory>()
+
+var counter = stateFactory.NewMutable(0);
+var name    = stateFactory.NewMutable("Alice");
+
+// With options
+var state = stateFactory.NewMutable(new MutableState<int>.Options {
+    InitialValue = 42,
+    Category = "MyCounter",
+    EventConfigurator = s => {
+        s.Updated += (state, _) => Console.WriteLine($"Updated: {state.Value}");
+    },
+});
+```
+
+### Reading and writing
+
+```csharp
+int value = counter.Value;      // Read
+
+counter.Value = 10;             // Write (triggers invalidation + immediate update)
+counter.Set(20);                // Equivalent
+counter.Set(v => v.Value + 1);  // Atomic increment
+
+// Error states
+counter.SetError(new InvalidOperationException("Something went wrong"));
+int lastGood = counter.LastNonErrorValue; // Still available
+```
+
+### Using `MutableState` as a compute method dependency
+
+A `MutableState<T>` can be read inside a compute method via its `Use()` method. This registers the state as a dependency of the current computation — changing the state automatically invalidates the compute method result:
+
+```csharp
+public class GreetingService : IComputeService
+{
+    private readonly MutableState<string> _name;
+
+    public GreetingService(StateFactory stateFactory)
+    {
+        _name = stateFactory.NewMutable("World");
+    }
+
+    [ComputeMethod]
+    public virtual async Task<string> GetGreeting()
+    {
+        var name = await _name.Use(); // Registers as dependency
+        return $"Hello, {name}!";
+    }
+
+    public void SetName(string name) => _name.Value = name;
+}
+```
+
+Setting `_name.Value` invalidates `GetGreeting()`'s cached result automatically — no manual `Invalidation.Begin()` required.
+
+## `ComputedState<T>` — auto-updating derived state
+
+`ComputedState<T>` pairs a compute function with an automatic update loop. When the underlying `Computed<T>` is invalidated, the state waits for the configured delay, then recomputes. This is the mechanism that powers live UIs in Fusion+Blazor applications.
+
+### Creating a `ComputedState<T>`
+
+```csharp
+// Simple: compute function only
+using var state = stateFactory.NewComputed(
+    async ct => await someService.GetData(ct));
+
+// With initial value and update delay
+using var state = stateFactory.NewComputed(
+    new ComputedState<string>.Options {
+        InitialValue = "Loading...",
+        UpdateDelayer = FixedDelayer.Get(1), // 1 second delay
+        EventConfigurator = s => {
+            s.AddEventHandler(StateEventKind.All,
+                (state, kind) => Console.WriteLine($"{kind}: {state.Value}"));
+        },
+    },
+    async (state, ct) => {
+        var counter = await counters.Get("a");
+        var mutableValue = await mutableState.Use(ct);
+        return $"({counter}, {mutableValue})";
+    });
+
+await computedState.Update(); // Wait for first computation to complete
+```
+
+<Warning>
+`ComputedState<T>` instances **must be disposed** when no longer needed. If not disposed, the update loop runs indefinitely and the state holds references into the dependency graph, preventing garbage collection.
+</Warning>
+
+### `ComputedState<T>` lifecycle
+
+<Steps>
+  <Step title="Created">
+    The state is created with an initial value (if provided). If `TryComputeSynchronously` is `true` (the default), Fusion attempts an immediate synchronous computation.
+  </Step>
+  <Step title="Invalidated">
+    The underlying `Computed<T>` becomes stale — either because a dependency was invalidated, or because `AutoInvalidationDelay` fired. The `Invalidated` event fires.
+  </Step>
+  <Step title="Delaying">
+    The state waits for `UpdateDelayer.Delay()` to complete before recomputing. This can be shortened to zero by a UI action tracked via `UIActionTracker`.
+  </Step>
+  <Step title="Updating">
+    Recomputation begins. The `Updating` event fires. The compute function runs.
+  </Step>
+  <Step title="Updated">
+    The new value is available. `state.Computed` is replaced atomically. The `Updated` event fires. Back to step 2 on the next invalidation.
+  </Step>
+</Steps>
+
+### Example output
+
+The following shows `ComputedState<T>` reacting to external changes (timestamps included to show the 1-second update delay):
+
+```
+0.008s: Invalidated, Value: <initial>
+0.013s: Updating, Value: <initial>
+0.130s: Updated, Value: (6, x)        ← first computation complete
+Increment(a)
+0.131s: Invalidated, Value: (6, x)
+1.139s: Updating, Value: (6, x)       ← 1 second delay elapsed
+1.248s: Updated, Value: (7, x)        ← recomputed
+2.135s: Invalidated, Value: (7, x)    ← mutableState.Set("y") triggered this
+3.143s: Updating, Value: (7, x)
+3.252s: Updated, Value: (7, y)
+```
+
+## `StateFactory` — creating state instances
+
+`StateFactory` is the factory for all state objects. Register Fusion with `services.AddFusion()` and it is automatically available in the DI container:
+
+```csharp
+// Preferred: extension method
+var stateFactory = services.StateFactory();
+
+// Or explicitly
+var stateFactory = services.GetRequiredService<StateFactory>();
+
+// For tests without full DI
+var stateFactory = StateFactory.Default;
+```
+
+`StateFactory.Default` creates a minimal service provider with just the Fusion services needed to create states. You can replace it in tests:
+
+```csharp
+StateFactory.Default = myServiceProvider.StateFactory();
+```
+
+## Invalidation — marking computed values as stale
+
+Invalidation is how you signal that a cached result is no longer valid. There are two ways to invalidate:
+
+### 1. Via `Invalidation.Begin()` scope
+
+The recommended pattern for invalidating from a write method:
+
+```csharp
+public void Increment(string key)
+{
+    _counters.AddOrUpdate(key, _ => 1, (_, v) => v + 1);
+
+    using (Invalidation.Begin()) {
+        // Any compute method call inside this block:
+        // - Does NOT execute the method body
+        // - Completes synchronously, returning default(T)
+        // - Invalidates the cached Computed<T> for that (service, method, args) tuple
+        _ = Get(key);
+    }
+}
+```
+
+Inside `Invalidation.Begin()`, compute method calls are purely declarative — they describe *which* cached values to mark stale, without executing any logic. This means you can call them safely even if their backing data is now gone.
+
+### 2. Directly on a `Computed<T>` instance
+
+If you hold a `Computed<T>` reference, you can invalidate it directly:
+
+```csharp
+var computed = await Computed.Capture(() => counters.Get("a"));
+computed.Invalidate(); // Immediately marks as stale
+
+// With a delay
+computed.Invalidate(TimeSpan.FromSeconds(30));
+
+// With an explicit invalidation source for debugging
+computed.Invalidate(new InvalidationSource("Scheduled cache expiry"));
+```
+
+### Cascading invalidation
+
+Invalidation always cascades through the dependency DAG. Invalidating `Get("a")` automatically invalidates every `Computed<T>` that — directly or indirectly — depended on `Get("a")`, including `Sum("a","b")`:
+
+```csharp
+counters.Increment("a"); // Invalidates Get(a), which cascades to Sum(a,b)
+
+await counters.Sum("a", "b"); // Recomputes both Get(a) and Sum(a,b)
+await counters.Sum("a", "b"); // Cache hit again
+```
+
+<Note>
+Cascading invalidation is synchronous and happens immediately when `Invalidate()` is called. Recomputation is lazy — it only happens when a caller requests the value.
+</Note>
+
+## Update delayers — controlling recomputation timing
+
+An `IUpdateDelayer` controls how long `ComputedState<T>` waits after invalidation before recomputing.
+
+### `FixedDelayer`
+
+A simple fixed delay between updates:
+
+```csharp
+FixedDelayer.Get(1)      // 1 second
+FixedDelayer.Get(0.5)    // 500ms
+FixedDelayer.NextTick    // ~16ms — one timer tick
+FixedDelayer.MinDelay    // Minimum safe delay (default: 32ms)
+```
+
+<Warning>
+`FixedDelayer.NoneUnsafe` and `FixedDelayer.YieldUnsafe` have no meaningful delay. Using them on a state that recomputes frequently can peg a CPU core at 100%. Only use them in controlled test scenarios.
+</Warning>
+
+### `UpdateDelayer`
+
+The UI-aware delayer. When a `UIActionTracker` detects a user action in progress, the delay is shortened to `MinDelay`, giving instant feedback:
+
+```csharp
+var delayer = new UpdateDelayer(uiActionTracker, TimeSpan.FromSeconds(1));
+```
+
+`ComputedStateComponent<T>` in Fusion's Blazor integration uses `UpdateDelayer` by default so that changes triggered by user interactions reflect immediately while background updates are throttled.
+
+### Changing defaults
+
+```csharp
+// Global defaults (set at startup)
+FixedDelayer.Defaults.MinDelay = TimeSpan.FromMilliseconds(50);
+UpdateDelayer.Defaults.UpdateDelay = TimeSpan.FromSeconds(2);
+```
+
+## Comparison: `MutableState<T>` vs `ComputedState<T>`
+
+| Feature | `MutableState<T>` | `ComputedState<T>` |
+|---------|-------------------|---------------------|
+| Value source | Set externally (`state.Value = x`) | Computed from a function |
+| `state.Computed` always consistent? | Yes | No (may be invalidated) |
+| Auto-updates after invalidation | No (instant on `Set`) | Yes, after `UpdateDelayer` |
+| Must dispose | No | Yes |
+| Has `UpdateDelayer` | No | Yes |
+| Typical use case | UI inputs, local selection state | Derived/aggregated data from compute services |
+
+## Common patterns
+
+### Invalidating on write (the standard pattern)
+
+```csharp
+public async Task<User> GetUser(long userId)
+    => await _db.Users.FindAsync(userId);
+
+public async Task UpdateUser(User user)
+{
+    await _db.SaveChangesAsync();
+    using (Invalidation.Begin()) {
+        _ = GetUser(user.Id); // Invalidate the specific user's cache entry
+    }
+}
+```
+
+### Cascading invalidation across service boundaries
+
+```csharp
+public class OrderService : IComputeService
+{
+    private readonly ProductService _products;
+
+    [ComputeMethod]
+    public virtual async Task<OrderSummary> GetOrderSummary(long orderId)
+    {
+        var order = await GetOrder(orderId);
+        // Calling a compute method from another service creates a cross-service dependency
+        var product = await _products.GetProduct(order.ProductId);
+        return new OrderSummary(order, product);
+    }
+}
+```
+
+When `_products.GetProduct(id)` is invalidated, `GetOrderSummary` for any order referencing that product is automatically invalidated as well. Cross-service dependency tracking works exactly the same as within a single service.
+
+### Using `MutableState` for UI filter state
+
+```csharp
+// In a Blazor component (simplified)
+private MutableState<string> _searchQuery = null!;
+private ComputedState<IReadOnlyList<Item>> _results = null!;
+
+protected override void OnInitialized()
+{
+    _searchQuery = StateFactory.NewMutable("");
+    _results = StateFactory.NewComputed(
+        FixedDelayer.Get(0.3), // Debounce search by 300ms
+        async ct => {
+            var query = await _searchQuery.Use(ct);
+            return await _searchService.Search(query, ct);
+        });
+    _results.Updated += (_, _) => InvokeAsync(StateHasChanged);
+}
+```
+
+Setting `_searchQuery.Value` invalidates `_results`, which recomputes after 300ms — a debounced reactive search with minimal code.
+
+## Events reference
+
+All states fire three events during their lifecycle:
+
+```csharp
+state.Invalidated += (s, kind) => {
+    // Underlying Computed<T> became inconsistent
+    // For ComputedState: recomputation will begin after UpdateDelayer
+};
+
+state.Updating += (s, kind) => {
+    // Recomputation is about to start
+};
+
+state.Updated += (s, kind) => {
+    // New value is available — s.Value is fresh
+    Console.WriteLine($"New value: {s.Value}");
+};
+```
+
+Use `EventConfigurator` in options to attach handlers before the state begins computing (so you never miss the very first events):
+
+```csharp
+var state = stateFactory.NewComputed(
+    new ComputedState<int>.Options {
+        EventConfigurator = s => s.AddEventHandler(
+            StateEventKind.All,
+            (state, kind) => Console.WriteLine($"{kind}: {state.Value}")),
+    },
+    async ct => await GetValue(ct));
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Compute Services" href="/concepts/compute-services">
+    How IComputeService and [ComputeMethod] define the data model that states track.
+  </Card>
+  <Card title="Computed&lt;T&gt; values" href="/concepts/computed-values">
+    Deep dive into the Computed&lt;T&gt; instances that states wrap.
+  </Card>
+  <Card title="Blazor components" href="/blazor/components">
+    How ComputedStateComponent&lt;T&gt; integrates states with Blazor rendering.
+  </Card>
+  <Card title="Entity Framework" href="/advanced/entity-framework">
+    Patterns for invalidating compute method caches from EF Core transactions.
+  </Card>
+</CardGroup>

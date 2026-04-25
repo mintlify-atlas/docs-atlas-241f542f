@@ -1,0 +1,308 @@
+---
+title: "ActualLab.Fusion API reference"
+description: "Reference for all public types in ActualLab.Fusion: IComputeService, Computed<T>, states, invalidation, sessions, and the FusionBuilder DI configuration."
+---
+
+`ActualLab.Fusion` is the core package that delivers real-time, automatically-cached compute services to your application. It defines the `IComputeService` tagging interface, the `Computed<T>` class that tracks cached results and their dependencies, the state abstractions that power reactive UI updates, and the invalidation primitives that make everything consistent.
+
+**NuGet package:** [`ActualLab.Fusion`](https://www.nuget.org/packages/ActualLab.Fusion/)
+
+<Note>
+  This package is the only dependency you need for local (single-process) Fusion. Add `ActualLab.Fusion.Server` for server-side hosting over RPC, `ActualLab.Fusion.Blazor` for Blazor components, and `ActualLab.Fusion.EntityFramework` for EF Core integration.
+</Note>
+
+---
+
+## Core types
+
+<ResponseField name="IComputeService" type="interface">
+  Tagging interface that every compute service must implement. Fusion's source generator uses it to identify which services need proxy generation. Compute services must also declare their compute methods as `public virtual async Task<T>` and annotate them with `[ComputeMethod]`.
+
+  ```csharp
+  public class CounterService : IComputeService
+  {
+      [ComputeMethod]
+      public virtual async Task<int> Get(string key) { ... }
+  }
+  ```
+</ResponseField>
+
+<ResponseField name="Computed<T>" type="class">
+  The central abstraction in Fusion. Each instance represents the cached result of a single `(service, method, arguments)` call. Key characteristics:
+
+  - Starts in `Computing` state while being produced; transitions to `Consistent` on completion; eventually becomes `Inconsistent` (invalidated).
+  - Tracks which other `Computed<T>` instances were used during its computation (dependency graph).
+  - Invalidation cascades automatically: when a `Computed<T>` is invalidated, everything that depends on it is also invalidated.
+  - Use `Computed.Capture(() => service.Method(args))` to obtain a `Computed<T>` directly.
+  - Use `computed.WhenInvalidated()` to await the next invalidation.
+  - Use `computed.Changes()` to get an `IAsyncEnumerable<Computed<T>>` of successive consistent versions.
+
+  ```csharp
+  var computed = await Computed.Capture(() => counters.Get("a"));
+  Console.WriteLine(computed.Value);       // 2
+  Console.WriteLine(computed.IsConsistent()); // True
+
+  await computed.WhenInvalidated();
+  var updated = await computed.Update();
+  Console.WriteLine(updated.Value); // new value
+  ```
+</ResponseField>
+
+<ResponseField name="ComputedOptions" type="record">
+  Configuration record for individual compute methods. Set via `[ComputeMethod(MinCacheDuration = 5)]` or by overriding `GetComputedOptions()` in the service. Key properties:
+
+  | Property | Default | Description |
+  |----------|---------|-------------|
+  | `MinCacheDuration` | 0 | Minimum time before a `Computed<T>` can be collected even if consistent. |
+  | `MaxStaleDuration` | ∞ | Maximum age before a `Computed<T>` is auto-invalidated. |
+  | `AutoInvalidationDelay` | 0 | Delay before auto-invalidation after the computed becomes consistent. |
+  | `IsAsyncComputed` | true | Whether the method runs asynchronously. |
+</ResponseField>
+
+<ResponseField name="ComputedRegistry" type="class">
+  Global singleton registry of all live `Computed<T>` instances. Stores them as weak references and runs periodic pruning to release unused instances. You generally do not interact with this type directly.
+</ResponseField>
+
+<ResponseField name="ComputeContext" type="class">
+  Tracks the current compute call context via an async-local variable. When a compute method runs inside another compute method, the dependency is registered here. Use `Computed.GetCurrent()` inside a compute method to access the computing `Computed<T>`.
+</ResponseField>
+
+---
+
+## Attributes
+
+<ResponseField name="[ComputeMethod]" type="attribute">
+  Marks a `public virtual async Task<T>` method as a compute method. The Fusion proxy intercepts calls, caches results in `Computed<T>` instances, and tracks inter-method dependencies automatically.
+
+  ```csharp
+  [ComputeMethod(MinCacheDuration = 10)]
+  public virtual async Task<UserProfile> GetProfile(long userId, CancellationToken ct = default)
+  {
+      // called at most once per userId while the computed stays consistent
+      return await db.Users.FindAsync(userId, ct);
+  }
+  ```
+</ResponseField>
+
+<ResponseField name="[RemoteComputeMethod]" type="attribute">
+  Extends `[ComputeMethod]` with remote-compute caching configuration. Applies to client-side compute methods that back their results with `RemoteComputed<T>`. Controls cache lifetime and ETag-style validation on reconnection.
+</ResponseField>
+
+---
+
+## States
+
+States combine a `Computed<T>` with an auto-update loop, making them the right choice for reactive UI and background processing.
+
+<ResponseField name="IState<T> / State<T>" type="interface/class">
+  The common abstraction for all states. Exposes:
+  - `Computed` — the current `Computed<T>` (may be inconsistent)
+  - `Snapshot` — an atomic snapshot of the state lifecycle
+  - `Value` / `Error` — forwarded from `Computed`
+  - `LastNonErrorValue` / `LastNonErrorComputed` — the last valid value, even when current state has an error
+  - `WhenInvalidated()`, `Changes()` — reactive access to future updates
+</ResponseField>
+
+<ResponseField name="MutableState<T>" type="class">
+  A variable wrapped in a `Computed<T>` envelope. Setting `state.Value = newValue` or calling `state.Set(result)` creates a new consistent computed and invalidates the old one. Use in compute methods as a dependency to trigger recomputation when UI inputs change.
+
+  ```csharp
+  var state = stateFactory.NewMutable(initialValue: 0);
+  state.Set(42); // triggers invalidation of anything that depends on this state
+  ```
+</ResponseField>
+
+<ResponseField name="ComputedState<T>" type="class">
+  A state backed by a compute method (expressed as a lambda or a method reference). Automatically recomputes after invalidation, subject to the configured `IUpdateDelayer` delay. Powers `ComputedStateComponent<T>` in Blazor.
+
+  ```csharp
+  using var state = stateFactory.NewComputed(
+      new ComputedState<string>.Options {
+          InitialValue = "loading...",
+          UpdateDelayer = FixedDelayer.Get(1), // 1-second delay after invalidation
+      },
+      async (state, ct) => {
+          var count = await counterService.Get("hits");
+          return $"Hits: {count}";
+      });
+
+  await state.Update(); // ensure first value is ready
+  Console.WriteLine(state.Value); // "Hits: 0"
+  ```
+</ResponseField>
+
+<ResponseField name="StateFactory" type="class">
+  DI singleton that creates `MutableState<T>` and `ComputedState<T>` instances. Acquire via `sp.StateFactory()` or `sp.GetRequiredService<StateFactory>()`. `StateFactory.Default` is a convenience singleton for tests.
+</ResponseField>
+
+<ResponseField name="StateSnapshot<T>" type="struct">
+  An immutable snapshot of the current state lifecycle, including `Computed`, `LastNonErrorComputed`, and event ordering. Accessing `state.Snapshot` is the thread-safe way to read both `HasValue` and `Value` atomically.
+</ResponseField>
+
+---
+
+## Invalidation
+
+<ResponseField name="Invalidation" type="static class">
+  Static helper to check whether code is currently inside an invalidation scope and to open new scopes.
+
+  ```csharp
+  public void UpdateCounter(string key)
+  {
+      _counters[key]++;
+      using (Invalidation.Begin()) {
+          // Any compute method call here invalidates the cached result
+          // for that exact (method, arguments) combination.
+          _ = Get(key);  // invalidates cached result of Get(key)
+      }
+  }
+  ```
+</ResponseField>
+
+<ResponseField name="InvalidationSource" type="struct">
+  Describes the reason for an invalidation — whether it was explicit, from a dependency cascade, or from a remote signal. Available via `ComputeContext.Current.InvalidationSource` inside an invalidation scope.
+</ResponseField>
+
+<ResponseField name="UpdateDelayer" type="record">
+  An `IUpdateDelayer` that integrates with `UIActionTracker`. When the tracker reports that a user action just completed, the delayer returns zero delay — so states update instantly after user-initiated mutations and then fall back to the configured delay for background updates.
+</ResponseField>
+
+<ResponseField name="FixedDelayer" type="record">
+  A simple `IUpdateDelayer` that always returns the same configured delay. Use `FixedDelayer.Get(seconds)` or `FixedDelayer.MinDelay` for zero delay. Suitable for server-side components and unit tests.
+
+  ```csharp
+  // Zero delay — recompute as fast as possible
+  services.AddScoped<IUpdateDelayer>(_ => FixedDelayer.MinDelay);
+
+  // 250ms delay after invalidation
+  services.AddScoped<IUpdateDelayer>(_ => FixedDelayer.Get(0.25));
+  ```
+</ResponseField>
+
+---
+
+## Sessions
+
+Sessions represent authenticated user identity scoped to a single client connection or browser tab.
+
+<ResponseField name="Session" type="record">
+  Immutable record holding a unique string `Id`. Sessions are created server-side and delivered to clients via cookies or query strings. They may carry tags (key-value pairs) used for shard resolution and tenant routing.
+
+  ```csharp
+  var session = new Session(Ulid.NewUlid().ToString());
+  var tagged  = session.WithTag("tenant", "acme");
+  ```
+</ResponseField>
+
+<ResponseField name="SessionFactory" type="delegate">
+  A delegate `Func<string, Session>` registered in DI for creating `Session` instances. Override to add custom validation or tag initialization.
+</ResponseField>
+
+<ResponseField name="SessionResolver" type="class">
+  Resolves the current `Session` from the DI scope. In Blazor Server, it reads the session from the circuit. In WASM, it reads it from the query string or cookies. Use `sessionResolver.GetSession(ct)` in services.
+</ResponseField>
+
+<ResponseField name="ISessionCommand<T>" type="interface">
+  Marker interface for commands that are scoped to a specific `Session`. Implementing this ensures the shard resolver can extract the session and route the command to the correct database shard.
+</ResponseField>
+
+---
+
+## Remote and client-side compute
+
+<ResponseField name="RemoteComputed<T>" type="class">
+  A `Computed<T>` whose value comes from a remote RPC call to a server-side compute method. Behaves identically to a local `Computed<T>` — it is consistent until the server invalidates it and then triggers re-fetch. When the peer disconnects, `RemoteComputed<T>` serves the last cached value and auto-invalidates upon reconnection.
+</ResponseField>
+
+<ResponseField name="RemoteComputedCache" type="class">
+  Abstract base for persistent caches of `RemoteComputed<T>` values. Implement to add offline-capable caching using local storage, SQLite, or similar. Register via `fusionBuilder.AddComputedCache<TCache>()`.
+</ResponseField>
+
+---
+
+## DI configuration
+
+<ResponseField name="FusionBuilder" type="struct">
+  Fluent builder returned by `services.AddFusion()`. Use it to register compute services, configure RPC, and set up Blazor or server-side hosting.
+
+  ```csharp
+  var fusion = services.AddFusion(RpcServiceMode.Server);
+
+  // Register a local compute service
+  fusion.AddComputeService<CounterService>();
+
+  // Register as a server (exposed over RPC) with an interface
+  fusion.AddServer<ICounterService, CounterService>();
+
+  // Register a compute service client (client-side RPC proxy)
+  fusion.AddClient<ICounterService>();
+
+  // Add Blazor component support
+  fusion.AddBlazor();
+
+  // Access the underlying RpcBuilder
+  var rpc = fusion.Rpc;
+  rpc.AddWebSocketClient("https://myserver/");
+  ```
+
+  Key methods:
+
+  | Method | Description |
+  |--------|-------------|
+  | `AddComputeService<T>()` | Register a local compute service singleton. |
+  | `AddServer<TInterface, TImpl>()` | Register and expose a compute service over RPC. |
+  | `AddClient<TInterface>()` | Register a client-side RPC proxy for an interface. |
+  | `AddDistributedService<TInterface, TImpl>()` | Register as both local and server (auto-routing). |
+  | `AddBlazor()` | Add Blazor component infrastructure. |
+  | `AddWebServer()` | Add ASP.NET Core RPC server and session middleware. |
+</ResponseField>
+
+---
+
+## Usage examples
+
+### Registering and consuming a compute service
+
+```csharp
+// Program.cs
+var fusion = services.AddFusion();
+fusion.AddComputeService<ProductService>();
+
+// ProductService.cs
+public class ProductService : IComputeService
+{
+    [ComputeMethod]
+    public virtual async Task<Product?> Get(long id, CancellationToken ct = default)
+        => await db.Products.FindAsync(id, ct);
+
+    public async Task Update(UpdateProductCommand cmd, CancellationToken ct = default)
+    {
+        await db.SaveAsync(cmd.Product, ct);
+        using (Invalidation.Begin())
+            _ = Get(cmd.Product.Id, default);
+    }
+}
+```
+
+### Observing changes with Changes()
+
+```csharp
+var computed = await Computed.Capture(() => productService.Get(productId));
+await foreach (var c in computed.Changes(cancellationToken))
+    Console.WriteLine($"Product updated: {c.Value?.Name}");
+```
+
+<CardGroup cols={2}>
+  <Card title="Compute services concept" href="/concepts/compute-services">
+    Deep dive into how caching and dependency tracking work.
+  </Card>
+  <Card title="States and invalidation" href="/concepts/states-and-invalidation">
+    Learn how MutableState and ComputedState power reactive UIs.
+  </Card>
+  <Card title="Blazor components" href="/blazor/components">
+    ComputedStateComponent and how to build real-time Blazor UIs.
+  </Card>
+  <Card title="RPC API reference" href="/reference/rpc">
+    ActualLab.Rpc types for distributed compute services.
+  </Card>
+</CardGroup>

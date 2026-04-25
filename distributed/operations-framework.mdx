@@ -1,0 +1,373 @@
+---
+title: "Operations Framework: multi-host invalidation"
+description: "How Fusion's Operations Framework propagates cache invalidations across all server instances using database-backed operation logs and event dispatch."
+---
+
+When you run a single server, Fusion's in-process invalidation is all you need: a mutation invalidates the relevant `Computed<T>` values, and they are recomputed on the next request. Add a second server and the problem changes — Server A writes to the database and invalidates its own cache, but Servers B and C still serve stale data from their caches.
+
+The Operations Framework (OF) solves this by treating every command as a logged **operation** stored in the database inside the same transaction as the business data. A background reader on every host detects new operations and replays only their invalidation logic, keeping all caches consistent across the cluster.
+
+## The problem without Operations Framework
+
+Consider a three-server deployment:
+
+1. A user sends a profile update request to **Server A**
+2. Server A writes the new data to the database and invalidates its local `Computed<T>` cache
+3. **Servers B and C** still have the old profile in their caches
+4. Users connected to B and C continue seeing stale data until their cached values expire
+
+Without OF you would need to build this infrastructure yourself: a message queue or pub/sub system, retry logic, deduplication to avoid double-processing, and transaction handling to keep the database write and the notification atomic.
+
+With OF, all of this is handled automatically.
+
+## What Operations Framework provides
+
+<CardGroup cols={2}>
+  <Card title="Multi-host invalidation" icon="arrows-spin">
+    Every committed operation is detected by all server instances, which replay its invalidation block to keep their caches consistent.
+  </Card>
+  <Card title="Transactional outbox" icon="database">
+    The operation record is written in the same database transaction as your business data — if the transaction rolls back, no invalidation is sent.
+  </Card>
+  <Card title="Reliable event dispatch" icon="bolt">
+    Operations can produce `OperationEvent` records that are dispatched as commands after the transaction commits, with configurable delays and conflict strategies.
+  </Card>
+  <Card title="Transient error retry" icon="rotate">
+    `OperationReprocessor` retries commands that fail with transient errors (deadlocks, timeouts) using exponential backoff.
+  </Card>
+</CardGroup>
+
+## Required packages
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion` | Core OF abstractions and in-memory scope |
+| `ActualLab.Fusion.EntityFramework` | EF Core implementation: `DbOperationScope`, operation logging, `DbOperationLogReader` |
+| `ActualLab.Fusion.EntityFramework.Npgsql` | PostgreSQL: `NpgsqlOperationLogWatcher` using `LISTEN/NOTIFY` |
+| `ActualLab.Fusion.EntityFramework.Redis` | Redis: `RedisOperationLogWatcher` using pub/sub |
+
+<Tip>
+`ActualLab.Fusion.EntityFramework` includes `FileSystemOperationLogWatcher` for local development. For production multi-host deployments, use the PostgreSQL or Redis watcher for near-instant cross-host notifications.
+</Tip>
+
+## How it works
+
+Operations Framework implements the **Transactional Outbox Pattern**:
+
+<Steps>
+  <Step title="Command execution">
+    A command handler calls `DbHub.CreateOperationDbContext()` which opens a database transaction and creates a `DbOperationScope`. The command's business logic runs inside this scope.
+  </Step>
+  <Step title="Operation logged atomically">
+    When `SaveChangesAsync()` commits, `DbOperationScope` writes a `DbOperation` row to the `_Operations` table in the same transaction. If the transaction rolls back for any reason, no operation is logged and no invalidation occurs.
+  </Step>
+  <Step title="Log watcher detects new operations">
+    `DbOperationLogReader` (a background service on every host) polls the operations table. Notification backends — PostgreSQL `LISTEN/NOTIFY`, Redis pub/sub, or file system watchers — provide near-instant wakeup instead of relying solely on polling.
+  </Step>
+  <Step title="Invalidation replayed on all hosts">
+    Each host that detects a new operation replays the command handler in **invalidation mode**: only the `if (Invalidation.IsActive)` block executes. This invalidates the same `Computed<T>` entries on every server without re-running the business logic.
+  </Step>
+</Steps>
+
+## Notification backends
+
+| Watcher | Registration | Best for |
+|---------|-------------|----------|
+| PostgreSQL `LISTEN/NOTIFY` | `AddNpgsqlOperationLogWatcher()` | PostgreSQL deployments — near-instant notifications |
+| Redis pub/sub | `AddRedisOperationLogWatcher()` | Any database with Redis available |
+| File system | `AddFileSystemOperationLogWatcher()` | Local development, single-machine setups |
+| None (polling only) | _(default)_ | Fallback; controlled by `CheckPeriod` |
+
+## Setting up Operations Framework
+
+### Step 1: Add DbSets to your DbContext
+
+```csharp
+public class AppDbContext : DbContextBase
+{
+    public DbSet<DbOperation> Operations => Set<DbOperation>();
+    public DbSet<DbEvent> Events => Set<DbEvent>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+        modelBuilder.Entity<DbOperation>().ToTable("_Operations");
+        modelBuilder.Entity<DbEvent>().ToTable("_Events");
+    }
+}
+```
+
+### Step 2: Configure services
+
+```csharp
+public static void ConfigureServices(IServiceCollection services, IHostEnvironment env)
+{
+    var fusion = services.AddFusion();
+    fusion.AddOperationReprocessor(); // enables retry for transient errors
+
+    services.AddDbContextServices<AppDbContext>(db => {
+        db.AddOperations(operations => {
+            operations.ConfigureOperationLogReader(_ => new() {
+                // Poll interval — the log watcher wakes this up early on new operations
+                CheckPeriod = TimeSpan.FromSeconds(env.IsDevelopment() ? 60 : 5).ToRandom(0.05),
+            });
+
+            // Choose one notification backend:
+            operations.AddNpgsqlOperationLogWatcher();   // PostgreSQL
+            // operations.AddRedisOperationLogWatcher(); // Redis
+            // operations.AddFileSystemOperationLogWatcher(); // local dev
+        });
+    });
+}
+```
+
+<Note>
+Operations Framework runs on the server only. You do not need this configuration in your Blazor WebAssembly or MAUI client projects.
+</Note>
+
+### Step 3: Write command handlers with the OF pattern
+
+Every command handler that modifies data follows a two-phase structure:
+
+```csharp
+[CommandHandler]
+public virtual async Task<Order> CreateOrder(
+    CreateOrderCommand command, CancellationToken cancellationToken = default)
+{
+    // Phase 1: INVALIDATION — runs on ALL hosts after the operation is committed
+    if (Invalidation.IsActive) {
+        _ = GetOrder(command.OrderId, default);
+        _ = GetOrdersByUser(command.UserId, default);
+        return default!; // return value is ignored in invalidation mode
+    }
+
+    // Phase 2: MAIN LOGIC — runs only on the originating host
+    await using var dbContext = await DbHub.CreateOperationDbContext(cancellationToken);
+
+    var order = new Order { /* ... */ };
+    dbContext.Orders.Add(order);
+    await dbContext.SaveChangesAsync(cancellationToken);
+
+    return order;
+}
+```
+
+Key requirements:
+
+- The method must be `virtual` — Fusion's proxy generator must be able to override it
+- The `[CommandHandler]` attribute registers it in the command pipeline
+- `Invalidation.IsActive` must be the first check in the method
+- `DbHub.CreateOperationDbContext()` opens a transaction that participates in the operation scope
+
+## DbOperationScope — managing transaction boundaries
+
+`DbOperationScope<TDbContext>` is created automatically when you call `DbHub.CreateOperationDbContext()`. It:
+
+- Opens a database transaction at the configured isolation level (default: `ReadCommitted`)
+- Writes the `DbOperation` row when `SaveChangesAsync()` is called
+- Commits both atomically
+
+You can configure the isolation level:
+
+```csharp
+operations.ConfigureOperationScope(_ => new() {
+    IsolationLevel = System.Data.IsolationLevel.Serializable,
+});
+```
+
+## Passing data to the invalidation block
+
+The invalidation block runs on every host, including hosts that did not execute the command's main logic. To pass data from the main logic phase to the invalidation phase, use `Operation.Items`:
+
+```csharp
+[CommandHandler]
+public virtual async Task DeleteUser(
+    DeleteUserCommand command, CancellationToken cancellationToken = default)
+{
+    var context = CommandContext.GetCurrent();
+
+    if (Invalidation.IsActive) {
+        // Retrieve the stored value — available on all hosts
+        var userId = context.Operation.Items.KeylessGet<long>();
+        _ = GetUser(userId, default);
+        return;
+    }
+
+    await using var db = await DbHub.CreateOperationDbContext(cancellationToken);
+    var user = await db.Users.FindAsync(command.UserId);
+
+    // Store the value for the invalidation block — serialized with the operation
+    context.Operation.Items.KeylessSet(user!.Id);
+
+    db.Users.Remove(user);
+    await db.SaveChangesAsync(cancellationToken);
+}
+```
+
+`Operation.Items` is JSON-serialized and stored in the database with the operation record. It is distinct from `CommandContext.Items`, which is in-memory only and not visible outside the originating host.
+
+| | `Operation.Items` | `CommandContext.Items` |
+|---|---|---|
+| **Scope** | All hosts (cross-host) | Originating host only |
+| **Persistence** | Stored in database | In-memory only |
+| **Available during** | Execution + Invalidation | Execution only |
+
+## OperationEvent — async event dispatch
+
+Commands can enqueue `OperationEvent` records that are dispatched as new commands after the transaction commits. This enables event-driven workflows with guaranteed at-least-once delivery:
+
+```csharp
+[CommandHandler]
+public virtual async Task<Order> CreateOrderWithEvent(
+    CreateOrderCommand command, CancellationToken cancellationToken = default)
+{
+    if (Invalidation.IsActive) { /* ... */ return default!; }
+
+    var context = CommandContext.GetCurrent();
+    await using var db = await DbHub.CreateOperationDbContext(cancellationToken);
+
+    var order = new Order { /* ... */ };
+    db.Orders.Add(order);
+    await db.SaveChangesAsync(cancellationToken);
+
+    // Enqueue a follow-up command — dispatched after the transaction commits
+    context.Operation.AddEvent(new SendOrderConfirmationCommand(order.Id));
+
+    return order;
+}
+```
+
+### Delayed and rate-limited events
+
+```csharp
+// Process after a delay
+context.Operation.AddEvent(new ReminderEvent(userId))
+    .SetDelayBy(TimeSpan.FromHours(24));
+
+// Process at a specific time
+context.Operation.AddEvent(new ScheduledEvent())
+    .SetDelayUntil(scheduledTime);
+
+// Rate-limited: at most one per hour per key
+context.Operation.AddEvent(new RateLimitedEvent())
+    .SetDelayUntil(now, TimeSpan.FromHours(1), $"rate-limit-{userId}");
+```
+
+### Conflict strategies
+
+```csharp
+// Skip if an event with the same UUID already exists (idempotent)
+context.Operation.AddEvent(new NotifyEvent(userId))
+    .SetUuid($"notify-{userId}-{DateTime.UtcNow:yyyy-MM-dd-HH}")
+    .SetUuidConflictStrategy(KeyConflictStrategy.Skip);
+
+// Fail on duplicate (default)
+context.Operation.AddEvent(new UniqueEvent())
+    .SetUuidConflictStrategy(KeyConflictStrategy.Fail);
+
+// Update existing event record
+context.Operation.AddEvent(new UpdatableEvent())
+    .SetUuidConflictStrategy(KeyConflictStrategy.Update);
+```
+
+## Nested commands
+
+When a command handler calls another command via `Commander.Call(...)`, the nested command is automatically logged as part of the parent operation. Its invalidation logic is replayed on all hosts together with the parent's:
+
+```csharp
+[CommandHandler]
+public virtual async Task<Order> CreateOrder(
+    CreateOrderCommand command, CancellationToken cancellationToken = default)
+{
+    if (Invalidation.IsActive) {
+        _ = GetOrder(command.OrderId, default);
+        return default!;
+    }
+
+    await using var dbContext = await DbHub.CreateOperationDbContext(cancellationToken);
+    var order = new Order { /* ... */ };
+    dbContext.Orders.Add(order);
+    await dbContext.SaveChangesAsync(cancellationToken);
+
+    // Nested command is automatically logged and invalidated on all hosts
+    await Commander.Call(new SendOrderConfirmationCommand(order.Id), cancellationToken);
+
+    return order;
+}
+```
+
+## Backend commands
+
+Commands that must only execute on the server should implement `IBackendCommand`. This prevents client-side proxies from attempting to handle them:
+
+```csharp
+public record DeleteUserCommand(long UserId) : ICommand<Unit>, IBackendCommand;
+```
+
+## Command pipeline priorities
+
+Operations Framework inserts several handlers into the command pipeline:
+
+| Priority | Handler | Purpose |
+|----------|---------|---------|
+| 100,000 | `OperationReprocessor` | Retries commands that fail with transient errors |
+| 11,000 | `NestedOperationLogger` | Logs nested commands and their items |
+| 10,000 | `InMemoryOperationScopeProvider` | Provides transient (non-persisted) scope |
+| 1,000 | `DbOperationScopeProvider` | Provides database scope per `DbContext` type |
+| 100 | `InvalidatingCommandCompletionHandler` | Runs invalidation after successful execution |
+
+## Configuration reference
+
+### Operation log reader
+
+```csharp
+operations.ConfigureOperationLogReader(_ => new() {
+    StartOffset      = TimeSpan.FromSeconds(3),            // look-back on startup
+    CheckPeriod      = TimeSpan.FromSeconds(5),            // poll interval (watcher wakes it up earlier)
+    BatchSize        = 64,                                 // operations per batch
+    ConcurrencyLevel = Environment.ProcessorCount * 4,    // parallel processing
+});
+```
+
+### Operation log trimmer
+
+```csharp
+operations.ConfigureOperationLogTrimmer(_ => new() {
+    MaxEntryAge = TimeSpan.FromMinutes(30), // keep operations for 30 minutes (default)
+    CheckPeriod = TimeSpan.FromMinutes(15),
+});
+```
+
+### Operation reprocessor
+
+```csharp
+fusion.AddOperationReprocessor(_ => new() {
+    MaxRetryCount = 3,
+    RetryDelays   = RetryDelaySeq.Exp(0.5, 3, 0.33), // exponential backoff with jitter
+});
+```
+
+## When to use Operations Framework
+
+Operations Framework is necessary only when you run **multiple server instances** that share a database. For single-server deployments, Fusion's built-in in-process invalidation is sufficient.
+
+<Warning>
+If you add a second server without Operations Framework, each server will have an independent cache. Mutations handled by one server will not invalidate the caches of the others, leading to stale data for users connected to those servers.
+</Warning>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Compute Service Clients" icon="arrows-spin" href="/distributed/compute-service-clients">
+    Understand how server-side invalidations reach clients over ActualLab.Rpc.
+  </Card>
+  <Card title="ActualLab.Rpc overview" icon="network-wired" href="/distributed/rpc-overview">
+    Learn about the transport layer that carries invalidation messages between client and server.
+  </Card>
+  <Card title="Entity Framework integration" icon="database" href="/advanced/entity-framework">
+    DbHub, DbServiceBase, and entity resolvers for building EF Core-backed Compute Services.
+  </Card>
+  <Card title="Scaling" icon="chart-bar" href="/advanced/scaling">
+    Architecture patterns for scaling Fusion applications across multiple servers and regions.
+  </Card>
+</CardGroup>

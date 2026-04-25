@@ -1,0 +1,330 @@
+---
+title: "Interceptors and compile-time proxy generation"
+description: "How ActualLab.Interception and ActualLab.Generators provide compile-time proxy generation for Compute Services, RPC, and CommandR with AOT compatibility."
+---
+
+`ActualLab.Interception` is a high-performance method interception library that powers all of
+Fusion's transparent behavior: Compute Service caching, CommandR pipeline routing, and RPC dispatch.
+Rather than emitting IL at runtime like Castle DynamicProxy, it uses **compile-time source generation**
+via `ActualLab.Generators` — producing proxy classes at build time for full AOT and NativeAOT
+compatibility and roughly 8× better performance than reflection-based alternatives.
+
+## Why compile-time proxies?
+
+Runtime IL-emit proxies (Castle DynamicProxy and friends) have several limitations:
+
+- They allocate heavily and box arguments for every intercepted call.
+- They are incompatible with NativeAOT and aggressive trimming.
+- They produce one new allocation per call, even for hot paths.
+
+`ActualLab.Interception` takes a different approach:
+
+- **Proxy classes are generated at compile time** by `ActualLab.Generators`, a Roslyn source generator.
+- **Zero boxing**: arguments are passed via the `ArgumentList` family of structs.
+- **One allocation per call** — just the `ArgumentList` wrapper, nothing else.
+- **AOT-safe**: no runtime reflection or IL emission.
+
+## Required packages
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Interception` | Core interception: `Interceptor`, `IProxy`, `Invocation`, `MethodDef` |
+| `ActualLab.Generators` | Roslyn source generator that creates proxy classes at compile time |
+
+<Note>
+If you use Fusion, RPC, or CommandR, both packages are already transitive dependencies.
+You only need to reference them directly when building custom interception without Fusion.
+</Note>
+
+## How the system works
+
+The interception pipeline has three layers:
+
+```
+Your interface                  Generated proxy                    Your interceptor
+┌─────────────────┐            ┌─────────────────────┐            ┌─────────────────┐
+│ IMyService      │            │ MyServiceProxy      │            │ MyInterceptor   │
+│ : IRequires...  │ ─────────> │ : IMyService        │ ─────────> │ : Interceptor   │
+│                 │  generates │ : IProxy            │  delegates │                 │
+│ Task<T> Foo()   │            │ Interceptor field   │     to     │ CreateHandler() │
+└─────────────────┘            └─────────────────────┘            └─────────────────┘
+```
+
+1. You mark an interface with `IRequiresAsyncProxy` or `IRequiresFullProxy`.
+2. `ActualLab.Generators` generates a `MyServiceProxy` class at compile time.
+3. At runtime, you call `Proxies.New(typeof(IMyService), interceptor)` to get an instance.
+4. All method calls on that instance are routed through your `Interceptor`.
+
+## IRequiresAsyncProxy vs IRequiresFullProxy
+
+| Interface | Intercepts | Use when |
+|-----------|------------|----------|
+| `IRequiresAsyncProxy` | `Task` and `ValueTask` returning methods | Your interception logic only needs async methods (most common) |
+| `IRequiresFullProxy` | Async **and** synchronous methods | You need to intercept sync methods too (e.g., property getters) |
+
+## Defining an interceptable interface
+
+```csharp
+// IRequiresAsyncProxy: generates proxy that intercepts async methods only
+// IRequiresFullProxy: generates proxy that intercepts both sync and async methods
+public interface IGreetingService : IRequiresAsyncProxy
+{
+    Task<string> GreetAsync(string name, CancellationToken cancellationToken = default);
+}
+```
+
+## Building a custom interceptor
+
+Extend `Interceptor` and override `CreateTypedHandler<TUnwrapped>` (or `CreateUntypedHandler` for
+maximum throughput — see below):
+
+```csharp
+public sealed class LoggingInterceptor : Interceptor
+{
+    // Options record is required — extend Interceptor.Options
+    public new record Options : Interceptor.Options
+    {
+        public static Options Default { get; set; } = new();
+    }
+
+    public LoggingInterceptor(Options settings, IServiceProvider services)
+        : base(settings, services)
+    {
+        // MustInterceptAsyncCalls = true; // Default
+        // MustInterceptSyncCalls = false; // Default, set to true for IRequiresFullProxy
+    }
+
+    // TUnwrapped is the unwrapped return type — e.g., string for Task<string>
+    protected override Func<Invocation, object?>? CreateTypedHandler<TUnwrapped>(
+        Invocation initialInvocation, MethodDef methodDef)
+    {
+        if (methodDef.IsAsyncMethod) {
+            var asyncInvoker = (Func<Invocation, Task<TUnwrapped>>)methodDef.InterceptedAsyncInvoker;
+            return invocation => {
+                Console.WriteLine($"Calling: {methodDef.FullName}");
+                var resultTask = LogAndWrap(methodDef, asyncInvoker.Invoke(invocation));
+                return methodDef.WrapAsyncInvokerResultOfAsyncMethod(resultTask);
+            };
+        }
+        return invocation => {
+            Console.WriteLine($"Calling: {methodDef.FullName}");
+            try {
+                var result = invocation.InvokeInterceptedUntyped();
+                Console.WriteLine($"Completed: {methodDef.FullName}");
+                return result;
+            }
+            catch (Exception e) {
+                Console.WriteLine($"Failed: {methodDef.FullName}: {e.Message}");
+                throw;
+            }
+        };
+    }
+
+    private static async Task<TUnwrapped> LogAndWrap<TUnwrapped>(MethodDef methodDef, Task<TUnwrapped> task)
+    {
+        try {
+            var result = await task.ConfigureAwait(false);
+            Console.WriteLine($"Completed: {methodDef.FullName}");
+            return result;
+        }
+        catch (Exception e) {
+            Console.WriteLine($"Failed: {methodDef.FullName}: {e.Message}");
+            throw;
+        }
+    }
+}
+```
+
+## Creating and using a proxy
+
+```csharp
+var services = new ServiceCollection()
+    .AddSingleton(LoggingInterceptor.Options.Default)
+    .AddSingleton<LoggingInterceptor>()
+    .BuildServiceProvider();
+
+var interceptor = services.GetRequiredService<LoggingInterceptor>();
+var realService = new GreetingService();
+
+// Proxies.New finds the generated proxy type automatically
+var proxy = (IGreetingService)Proxies.New(
+    typeof(IGreetingService),
+    interceptor,
+    proxyTarget: realService);  // pass-through to real implementation
+
+// All calls now flow through your interceptor
+var greeting = await proxy.GreetAsync("World");
+```
+
+## MethodDef — method metadata
+
+`MethodDef` is computed once per method and cached. It gives your interceptor everything it needs:
+
+| Property | Description |
+|----------|-------------|
+| `MethodInfo` | The `MethodInfo` being intercepted |
+| `FullName` | Full name like `MyNamespace.IService.MethodName` |
+| `ReturnType` | The declared return type |
+| `UnwrappedReturnType` | Inner type for `Task<T>` (i.e., `T`), or the return type for sync methods |
+| `IsAsyncMethod` | `true` when the method returns `Task` or `ValueTask` |
+| `ReturnsTask` / `ReturnsValueTask` | Specific async return type |
+| `CancellationTokenIndex` | Index of the `CancellationToken` parameter, or `-1` |
+| `DefaultResult` | Default return value (a completed task for async methods) |
+| `Parameters` | `ParameterInfo[]` array |
+| `InterceptedAsyncInvoker` | Pre-built delegate for invoking the intercepted async method |
+
+## Invocation — the call context
+
+Every intercepted call arrives as an `Invocation`. Here is how to access its members:
+
+```csharp
+protected override Func<Invocation, object?>? CreateTypedHandler<TUnwrapped>(
+    Invocation initialInvocation, MethodDef methodDef)
+{
+    if (methodDef.IsAsyncMethod) {
+        var asyncInvoker = (Func<Invocation, Task<TUnwrapped>>)methodDef.InterceptedAsyncInvoker;
+        return invocation => {
+            var proxy  = invocation.Proxy;                    // the proxy instance
+            var method = invocation.Method;                   // MethodInfo being called
+            var args   = invocation.Arguments;                // ArgumentList with call arguments
+            var target = invocation.InterfaceProxyTarget;     // target object (pass-through proxy)
+
+            // Read arguments without boxing
+            var arg0 = args.Get<string>(0);                   // first argument as string
+            var ct   = args.GetCancellationToken(1);          // CancellationToken helper
+
+            return methodDef.WrapAsyncInvokerResultOfAsyncMethod(asyncInvoker.Invoke(invocation));
+        };
+    }
+    return invocation => invocation.InvokeInterceptedUntyped();
+}
+```
+
+## ArgumentList — zero-boxing argument passing
+
+`ArgumentList` is a struct hierarchy (`ArgumentList0`, `ArgumentList1<T0>`,
+`ArgumentList2<T0, T1>`, etc.) that stores arguments without boxing value types.
+Your interceptor receives it via `invocation.Arguments` and accesses values with
+`args.Get<T>(index)`.
+
+This is one of the key reasons `ActualLab.Interception` achieves one allocation per call
+rather than one per argument — no boxing, no `object[]` intermediate array.
+
+## Typed vs untyped handlers
+
+| Handler type | Method to override | When to use |
+|---|---|---|
+| Typed (`CreateTypedHandler<TUnwrapped>`) | Default | Type-safe, slightly more generic instantiation overhead |
+| Untyped (`CreateUntypedHandler`) | Set `UsesUntypedHandlers = true` | Maximum throughput — used by `ComputeServiceInterceptor` internally |
+
+## Interceptor properties
+
+| Property | Default | Description |
+|----------|---------|-------------|
+| `MustInterceptAsyncCalls` | `true` | Intercept async methods |
+| `MustInterceptSyncCalls` | `false` | Intercept sync methods (requires `IRequiresFullProxy`) |
+| `MustValidateProxyType` | `true` | Validate that the proxy implements the correct interface |
+| `UsesUntypedHandlers` | `false` | Use untyped handlers instead of typed ones |
+
+## Built-in interceptors
+
+### SchedulingInterceptor
+
+Schedules async method execution on a custom `TaskFactory`:
+
+```csharp
+var interceptor = new SchedulingInterceptor(SchedulingInterceptor.Options.Default, services) {
+    TaskFactoryResolver = invocation => {
+        // Return null to skip scheduling (runs on current context)
+        // Return a TaskFactory to schedule on its scheduler
+        return myCustomTaskFactory;
+    },
+    NextInterceptor = anotherInterceptor,  // optional chaining
+};
+```
+
+### ScopedServiceInterceptor
+
+Creates a new `IServiceScope` for each method call — useful for wrapping scoped services
+behind a singleton proxy:
+
+```csharp
+var interceptor = new ScopedServiceInterceptor(ScopedServiceInterceptor.Options.Default, services) {
+    ScopedServiceType = typeof(IGreetingService),
+};
+
+// Each call: creates scope → resolves IGreetingService → invokes → disposes scope
+var proxy = (IGreetingService)Proxies.New(typeof(IGreetingService), interceptor);
+```
+
+### TypedFactoryInterceptor
+
+Creates new instances via `ActivatorUtilities.CreateFactory` on each synchronous method call.
+Useful for factory interfaces:
+
+```csharp
+var interceptor = new TypedFactoryInterceptor(TypedFactoryInterceptor.Options.Default, services);
+```
+
+## Pass-through proxies
+
+A pass-through proxy delegates to an actual implementation while intercepting calls:
+
+```csharp
+var realService = new GreetingService();
+
+var proxy = (IGreetingService)Proxies.New(
+    typeof(IGreetingService),
+    interceptor,
+    proxyTarget: realService  // calls will delegate to this
+);
+
+// Call flow: proxy → interceptor → realService
+var result = await proxy.GreetAsync("World");
+```
+
+## Type validation
+
+Override `ValidateTypeInternal` to validate type constraints once (results are cached):
+
+```csharp
+protected override void ValidateTypeInternal(Type type)
+{
+    foreach (var method in type.GetMethods()) {
+        if (method.GetCustomAttribute<MyRequiredAttribute>() is null)
+            throw new InvalidOperationException(
+                $"Method {method.Name} is missing [MyRequired]");
+    }
+}
+```
+
+## How Fusion uses interceptors
+
+Fusion builds four specialized interceptors on top of this system:
+
+<CardGroup cols={2}>
+  <Card title="ComputeServiceInterceptor" icon="bolt">
+    Powers `[ComputeMethod]` — implements caching, dependency tracking, and invalidation.
+    Uses untyped handlers for maximum performance.
+  </Card>
+  <Card title="CommandServiceInterceptor" icon="terminal">
+    Routes command handler calls through the CommandR pipeline, applying behaviors and middleware.
+  </Card>
+  <Card title="RpcInterceptor" icon="network-wired">
+    Handles remote procedure calls via `ActualLab.Rpc` — serializes arguments and dispatches
+    over WebSocket.
+  </Card>
+  <Card title="RemoteComputeServiceInterceptor" icon="cloud">
+    Combines compute and RPC interception for distributed Compute Service Clients that
+    receive server-side invalidations.
+  </Card>
+</CardGroup>
+
+<CardGroup cols={2}>
+  <Card title="Compute Services" icon="gear" href="/concepts/compute-services">
+    See how ComputeServiceInterceptor puts these primitives to work.
+  </Card>
+  <Card title="Performance" icon="gauge-high" href="/advanced/performance">
+    Benchmark results showing the 8× advantage over Castle DynamicProxy.
+  </Card>
+</CardGroup>

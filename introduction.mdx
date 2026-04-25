@@ -1,0 +1,159 @@
+---
+title: "ActualLab.Fusion: real-time .NET without the boilerplate"
+description: "ActualLab.Fusion adds automatic dependency tracking, cascading cache invalidation, and real-time state sync to any .NET app with almost no code changes."
+---
+
+ActualLab.Fusion is a .NET library that acts as **method-call middleware**, transparently enriching every call to Fusion-enhanced services with caching, dependency tracking, invalidation, and real-time propagation — with almost no changes to your existing code. Mark a method with `[ComputeMethod]`, register your service, and Fusion handles the rest: from in-memory memoization all the way to live UI updates on every connected client.
+
+## What is Fusion?
+
+Think of Fusion as **MSBuild for your method calls**. Just as MSBuild tracks source files and build artifacts so it only recompiles what has changed, Fusion tracks method call results and their dependencies so it only recomputes what has been invalidated.
+
+The analogy maps precisely:
+
+| MSBuild concept | Fusion equivalent |
+|-----------------|-------------------|
+| Source file | External data source (database, file, API) |
+| Build target | Method call like `GetUser(userId)` |
+| Build artifact | Cached method result (`Computed<T>`) |
+| Target dependency | Another compute method called during execution |
+| Incremental build | Only outdated results are recomputed on next access |
+
+Like MSBuild, Fusion uses **lazy computation**:
+
+- When something changes, dependent results are immediately marked stale — and that signal propagates instantly all the way to remote clients.
+- Recomputation happens only when a fresh result is actually requested.
+
+## The problems Fusion solves
+
+Building real-time apps traditionally means building separate infrastructure for every concern: a cache, an invalidation strategy, a WebSocket pub/sub system, client-side state management, and reconnection logic. Fusion collapses all of these into a single abstraction.
+
+| Problem | Fusion's answer | So you don't need... |
+|---------|-----------------|----------------------|
+| Caching | In-memory memoization by call arguments | Redis, memcached, ... |
+| Cache invalidation | Automatic dependency tracking + cascading invalidation | Manual tracking — an infamously hard problem |
+| Real-time updates | Client-side replicas are automatically invalidated when server-side values change | SignalR, WebSockets, custom pub/sub, ... |
+| Offline operation | Persistent cache support (IndexedDB, SQLite) is integrated into the RPC client | Service workers, sync logic, conflict resolution, ... |
+| Network chattiness | Persistent cache enables speculative execution, allowing hundreds of RPC calls to batch into a single frame | Request batching, debouncing, manual optimization, ... |
+| Network traffic | `ActualLab.Rpc` is 2–7x faster than gRPC and SignalR; Fusion integration adds cache-match responses | Protocol tuning, custom serialization, ... |
+| Client-side state management | Same abstractions everywhere: `Computed<T>`, `MutableState<T>`, and compute methods | MobX, Flux/Redux, Recoil, ... |
+| Single codebase | One codebase for Blazor Server, WebAssembly, and MAUI (iOS, Android, Windows, macOS) | Platform-specific code, multiple implementations, ... |
+
+**The best part: you get all of this without turning your code into a mess.** Fusion-based code looks as if Fusion isn't there at all — it's a decorator, not a framework you have to design around.
+
+## How it works conceptually
+
+Fusion maintains a **dependency graph of `Computed<T>` values** — one node per unique `(service, method, arguments)` combination. When a compute method runs, it records which other compute values it depends on. When a value is invalidated, that invalidation cascades immediately through every dependent node.
+
+### Compute methods
+
+A compute method is an `async virtual` method marked with `[ComputeMethod]` on a class that implements `IComputeService`:
+
+```csharp
+public class CounterService : IComputeService
+{
+    private readonly ConcurrentDictionary<string, int> _counters = new();
+
+    [ComputeMethod]
+    public virtual async Task<int> Get(string key)
+    {
+        return _counters.GetValueOrDefault(key, 0);
+    }
+
+    [ComputeMethod]
+    public virtual async Task<int> Sum(string key1, string key2)
+    {
+        // Calling other compute methods builds the dependency graph automatically.
+        // Sum(a, b) becomes dependent on Get(a) and Get(b).
+        var value1 = await Get(key1);
+        var value2 = await Get(key2);
+        return value1 + value2;
+    }
+
+    public void Increment(string key)
+    {
+        _counters.AddOrUpdate(key, _ => 1, (_, v) => v + 1);
+        using (Invalidation.Begin()) {
+            // Invalidate the cached result for Get(key).
+            // Because Sum depends on Get, Sum is also invalidated automatically.
+            _ = Get(key);
+        }
+    }
+}
+```
+
+<Tip>
+Compute methods must be `virtual` (so Fusion can intercept them via a generated proxy) and must return `Task<T>` or `ValueTask<T>`. The `[ComputeMethod]` attribute marks them for interception.
+</Tip>
+
+### The dependency graph
+
+Every time a compute method runs inside another compute method, Fusion registers a dependency edge between their `Computed<T>` nodes. When `Get("a")` is invalidated:
+
+1. `Sum("a", "b")` is immediately invalidated (it depended on `Get("a")`).
+2. Any other compute value that depended on `Sum("a", "b")` is also invalidated — and so on, cascading through the full graph.
+3. Invalidation propagates across the network to remote clients via `ActualLab.Rpc`.
+
+Recomputation happens lazily: the graph is repopulated only when a fresh value is actually requested, typically by a UI component re-rendering.
+
+### Cascading invalidation across the network
+
+The dependency graph extends across network boundaries. When a server-side `Computed<T>` is invalidated, `ActualLab.Rpc` sends an invalidation message to every connected client that holds a replica of that value. Client-side `Computed<T>` replicas are invalidated in turn, which triggers re-renders of any `ComputedStateComponent<T>` that depends on them — all without any manual subscription management.
+
+## Key capabilities and performance
+
+Fusion is not just correct — it's exceptionally fast.
+
+### Compute service throughput
+
+Benchmarks run on an AMD Ryzen 9 9950X3D:
+
+| Scenario | Without Fusion | With Fusion | Speedup |
+|----------|----------------|-------------|---------|
+| Local service, minimal writes | 38.6K calls/s | 313.75M calls/s | **>8,000x** |
+| Local service, continuous writes | 112.1K calls/s | 253.1M calls/s | **~2,259x** |
+| Remote service, continuous writes | 76.0K calls/s (REST) | 216.0M calls/s | **~2,841x** |
+
+These speedups come from eliminating redundant computation entirely. In real-world apps with deep dependency chains, the effective speedup is often higher still, because only the changed portion of the graph recomputes.
+
+### ActualLab.Rpc throughput
+
+`ActualLab.Rpc` is the fastest RPC protocol available on .NET, and it powers all of Fusion's distributed features:
+
+| Framework | Calls/s | Streaming items/s |
+|-----------|---------|-------------------|
+| **ActualLab.Rpc** | **9.46M** | **97.55M** |
+| SignalR | 5.03M | 16.39M |
+| gRPC | 1.30M | 42.70M |
+
+<Note>
+`ActualLab.Rpc` can be used independently of Fusion for pure high-performance RPC. When combined with Fusion, cache-match responses eliminate most round-trips entirely.
+</Note>
+
+## When to use Fusion
+
+Fusion is a strong fit whenever you need to maintain a consistent, live view of server-side data on the client:
+
+- **Blazor Server and WebAssembly apps** — `ComputedStateComponent<T>` gives you real-time UI with zero subscription boilerplate. The same component code works in both hosting modes.
+- **MAUI apps (iOS, Android, Windows, macOS)** — share service code across all platforms; offline mode is one configuration switch away.
+- **Distributed .NET services** — expose Compute Services over `ActualLab.Rpc` and get automatic cross-service cache invalidation without an external message bus.
+- **Read-heavy APIs** — eliminate redundant database and computation work with transparent in-memory caching that invalidates precisely and automatically.
+
+If your project involves real-time data, heavy read loads, or complex client state that must stay consistent with the server, Fusion is worth evaluating.
+
+## Continue reading
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Fusion and build your first real-time Blazor component in minutes.
+  </Card>
+  <Card title="Compute services" icon="gear" href="/concepts/compute-services">
+    Deep dive into compute methods, the dependency graph, and invalidation patterns.
+  </Card>
+  <Card title="Computed values" icon="cube" href="/concepts/computed-values">
+    Understand the `Computed<T>` lifecycle: Computing, Consistent, and Invalidated states.
+  </Card>
+  <Card title="States and invalidation" icon="arrows-rotate" href="/concepts/states-and-invalidation">
+    Learn about `MutableState<T>`, `ComputedState<T>`, and how to drive reactive updates.
+  </Card>
+</CardGroup>

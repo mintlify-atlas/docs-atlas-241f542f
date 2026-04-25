@@ -1,0 +1,90 @@
+---
+title: "Fusion sample projects and learning resources"
+description: "Official Fusion samples: HelloBlazorServer, TodoApp, real-time chat, and Voxt.ai. Setup instructions and what each project demonstrates about Fusion's model."
+---
+
+The official [Fusion Samples repository](https://github.com/ActualLab/Fusion.Samples) contains runnable projects that demonstrate Fusion's key features. All samples support both Blazor Server and Blazor WebAssembly hosting modes.
+
+## Getting the samples
+
+```bash
+git clone git@github.com:ActualLab/Fusion.Samples.git
+cd Fusion.Samples
+```
+
+Then follow the [README](https://github.com/ActualLab/Fusion.Samples/blob/master/README.md) for build and run instructions.
+
+## Sample projects
+
+<AccordionGroup>
+
+<Accordion title="HelloBlazorServer — simplest counter example">
+
+The smallest possible Fusion app. A counter service with `[ComputeMethod]` on `Get` and invalidation on `Increment`. A Blazor component inheriting `ComputedStateComponent<int>` displays the count and updates automatically.
+
+**What it demonstrates:**
+- `IComputeService` and `[ComputeMethod]` basics
+- `Invalidation.Begin()` on writes
+- `ComputedStateComponent<T>` in Blazor Server
+
+[View source](https://github.com/ActualLab/Fusion.Samples/tree/master/src/HelloBlazorServer)
+
+</Accordion>
+
+<Accordion title="TodoApp — full CRUD with real-time updates">
+
+A to-do list app with create, read, update, and delete operations. Demonstrates real-time updates across multiple browser windows — changing a todo in one tab instantly reflects in all others.
+
+**What it demonstrates:**
+- `[ComputeMethod]` on query methods
+- CommandR command handlers for mutations
+- Operations Framework for reliable invalidation
+- `ComputedStateComponent<T>` for live list rendering
+- Session-based authentication
+
+[View source](https://github.com/ActualLab/Fusion.Samples/tree/master/src/TodoApp)
+
+</Accordion>
+
+<Accordion title="Blazor Chat — real-time multi-window chat">
+
+A chat application that keeps all connected windows in sync in real time — including sign-in state. Demonstrates both Blazor Server and WebAssembly modes simultaneously using the same service code.
+
+**What it demonstrates:**
+- Multi-client real-time sync
+- Blazor Server and WebAssembly from the same codebase
+- Fusion authentication with session management
+- Distributed compute service clients
+
+[View source](https://github.com/ActualLab/Fusion.Samples/tree/master/src/Blazor)
+
+</Accordion>
+
+</AccordionGroup>
+
+## Production reference: Voxt.ai
+
+[Voxt.ai](https://voxt.ai) is a real-time voice chat app built by the Fusion authors. It powers the Fusion community chat channel and demonstrates Fusion at production scale:
+
+- Real-time audio with live transcription, translation, and AI summaries
+- Clients for WebAssembly, iOS, Android, and Windows — ~100% shared code
+- Offline mode via Fusion's persistent client-side caching
+- Thousands of computed instances per client, sub-second startup
+
+The Fusion team uses Voxt.ai as the primary proving ground for every Fusion release.
+
+## Video tutorials
+
+| Video | Content |
+|-------|---------|
+| [ActualLab.Fusion Video](https://youtu.be/eMO7AmI6ui4) | Overview of Fusion concepts and the dependency graph model |
+| [ActualLab.Rpc Video](https://youtu.be/vwm1l8eevak) | Deep dive into ActualLab.Rpc performance and protocol |
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build your first Fusion service step-by-step.
+  </Card>
+  <Card title="Core Concepts" icon="book" href="/concepts/compute-services">
+    Understand Compute Services and the dependency graph model.
+  </Card>
+</CardGroup>

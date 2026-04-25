@@ -1,0 +1,285 @@
+---
+title: "Compute Service Clients for distributed Fusion"
+description: "How Compute Service Clients proxy server-side Compute Services over ActualLab.Rpc, cache results client-side, and propagate invalidations automatically"
+---
+
+A Compute Service Client is a client-side proxy for a server-side Compute Service. Unlike a plain RPC proxy — which makes a network call every time you call a method — a Compute Service Client maintains a local replica of the server's `Computed<T>` values. It makes an RPC call only on a cache miss, and when the server invalidates a value the client is notified automatically and marks its local replica stale. The result is a distributed caching layer that behaves identically to local Compute Services, with no extra code.
+
+## What is a Compute Service Client?
+
+When you call a `[ComputeMethod]` through a Compute Service Client, the client:
+
+1. Checks whether it already holds a `Consistent` replica of that result
+2. If yes — returns the cached value immediately (no network round-trip)
+3. If no — makes an RPC call to the server, receives the result, and stores it as a `RemoteComputed<T>` replica
+4. Subscribes to invalidation notifications from the server for that specific call
+
+When the server later invalidates that computed value (for example because a `Post()` mutated the underlying data), ActualLab.Rpc sends a small `Invalidate(callId)` message to every subscribed client. The client marks its local `RemoteComputed<T>` as `Invalidated`, which cascades to any client-side `Computed<T>` values that depended on it.
+
+This mechanism is what powers real-time UI updates in Fusion's Blazor components: when a `ComputedStateComponent<T>` depends on a Compute Service Client, it re-renders automatically whenever the server data changes.
+
+## The four key behaviors
+
+<CardGroup cols={2}>
+  <Card title="Consistent behavior" icon="check-circle">
+    Every call result is backed by a `RemoteComputed<T>` that mirrors the server-side `Computed<T>`. Client-side Compute Services can depend on client proxies — invalidation cascades correctly.
+  </Card>
+  <Card title="Efficient caching" icon="database">
+    While a `Consistent` replica exists, subsequent calls to the same method with the same arguments return the cached value instantly. RPC is only used when no consistent replica is available.
+  </Card>
+  <Card title="Automatic invalidation" icon="rotate">
+    The server pushes `Invalidate` messages to clients when computed values change. No polling, no manual subscription wiring.
+  </Card>
+  <Card title="Resilience" icon="shield">
+    Transparent reconnection on disconnect, ETag-style consistency checks on reconnect, and optional persistent client-side caching are all handled by `ActualLab.Rpc` and `ActualLab.Fusion.Client`.
+  </Card>
+</CardGroup>
+
+## Setting up the shared interface
+
+Define a common interface that both the server-side service and the client-side proxy implement. This lets you inject either one through DI and use them interchangeably:
+
+```csharp
+// Shared between client and server projects
+public interface IChatService : IComputeService
+{
+    // Compute methods — results are cached on both server AND client
+    [ComputeMethod]
+    Task<List<string>> GetRecentMessages(CancellationToken cancellationToken = default);
+
+    [ComputeMethod]
+    Task<int> GetWordCount(CancellationToken cancellationToken = default);
+
+    // Regular (non-cached) methods — always go to the server
+    Task Post(string message, CancellationToken cancellationToken = default);
+    Task<int> GetWordCountPlainRpc(CancellationToken cancellationToken = default);
+}
+```
+
+<Note>
+Extending `IComputeService` (instead of `IRpcService`) is what distinguishes a Compute Service interface from a plain RPC interface. The proxy generator uses this to attach Fusion's caching and invalidation logic.
+</Note>
+
+## Server-side setup
+
+Implement the interface as a standard Compute Service and register it with `RpcServiceMode.Server`:
+
+```csharp
+public class ChatService : IChatService
+{
+    private readonly Lock _lock = new();
+    private List<string> _posts = new();
+
+    // virtual is required — Fusion's proxy must override the method
+    public virtual Task<List<string>> GetRecentMessages(CancellationToken cancellationToken = default)
+        => Task.FromResult(_posts);
+
+    public virtual async Task<int> GetWordCount(CancellationToken cancellationToken = default)
+    {
+        // Depends on GetRecentMessages() — invalidated automatically when messages change
+        var messages = await GetRecentMessages(cancellationToken).ConfigureAwait(false);
+        return messages
+            .Select(m => m.Split(" ", StringSplitOptions.RemoveEmptyEntries).Length)
+            .Sum();
+    }
+
+    public Task<int> GetWordCountPlainRpc(CancellationToken cancellationToken = default)
+        => GetWordCount(cancellationToken);
+
+    public Task Post(string message, CancellationToken cancellationToken = default)
+    {
+        lock (_lock) {
+            var posts = _posts.ToList();
+            posts.Add(message);
+            if (posts.Count > 10)
+                posts.RemoveAt(0);
+            _posts = posts;
+        }
+
+        using var _1 = Invalidation.Begin();
+        _ = GetRecentMessages(default); // GetWordCount() is invalidated automatically (it depends on GetRecentMessages())
+        return Task.CompletedTask;
+    }
+}
+```
+
+Register it in `Program.cs`:
+
+```csharp
+var builder = WebApplication.CreateBuilder();
+
+var fusion = builder.Services.AddFusion(RpcServiceMode.Server);
+fusion.AddWebServer();
+fusion.AddService<IChatService, ChatService>(RpcServiceMode.Server);
+
+var app = builder.Build();
+app.UseWebSockets();
+app.MapRpcWebSocketServer(); // mounts the RPC endpoint at /rpc/ws
+await app.RunAsync("http://localhost:22222/");
+```
+
+## Client-side setup
+
+On the client, register Fusion and a Compute Service Client for the same interface:
+
+```csharp
+var fusion = services.AddFusion();
+var rpc    = fusion.Rpc; // equivalent to services.AddRpc()
+
+rpc.AddWebSocketClient("http://localhost:22222/"); // server base URL
+fusion.AddClient<IChatService>();                  // registers the Compute Service Client
+```
+
+That's all — no extra code is needed. `IChatService` is now in DI as a Compute Service Client.
+
+## Using the client
+
+The API is identical to the server-side service. There is no visible difference at the call site:
+
+```csharp
+await using var services = CreateClientServiceProvider();
+var chatClient = services.GetRequiredService<IChatService>();
+
+// Capture the initial computed value and watch for changes
+var cWordCount0 = await Computed.Capture(() => chatClient.GetWordCount());
+_ = Task.Run(async () => {
+    await foreach (var cWordCount in cWordCount0.Changes())
+        Console.WriteLine($"GetWordCount() -> {cWordCount.Value}");
+});
+
+// Post messages — each post triggers a server-side invalidation
+// which propagates to all connected clients
+await chatClient.Post("Hello, World!");
+await Task.Delay(100);
+await chatClient.Post("One Two Three");
+await Task.Delay(1000);
+```
+
+Because `GetWordCount()` depends on `GetRecentMessages()` on the server, posting a message invalidates both — and the client receives invalidation notifications for both within milliseconds.
+
+## RemoteComputed\<T\>
+
+When the Compute Service Client stores a result locally it wraps it in a `RemoteComputed<T>` — a specialization of `Computed<T>` that:
+
+- Holds a copy of the server-computed value
+- Carries the call descriptor (service, method, arguments) needed to re-fetch it
+- Tracks an `ETag`-style hash of the server value for consistency checks on reconnect
+- Is invalidated by the RPC call tracker when the server sends an `Invalidate` message
+
+`RemoteComputed<T>` is transparent to consumers. Code that calls `Computed.Capture(...)`, iterates `Changes()`, or depends on the result in another Compute Service does not need to know it is talking to a remote replica.
+
+Sample output showing `RemoteComputed<T>` in action:
+
+```text
+GetWordCount() -> RemoteComputed<Int32>(..., State: Consistent), Value: 0
+GetWordCount() -> RemoteComputed<Int32>(..., State: Consistent), Value: 2
+GetWordCount() -> RemoteComputed<Int32>(..., State: Consistent), Value: 5
+```
+
+## Transparent reconnection and ETag checks
+
+When a client reconnects after a network interruption, Fusion does not blindly invalidate all replicas. Instead it re-validates each `RemoteComputed<T>` using an ETag-style hash of the stored value:
+
+- If the hash matches the server's current value, the replica stays `Consistent` — no re-render, no extra work
+- If the hash differs, the replica is invalidated and recomputed on the next access
+
+This means brief disconnections are invisible to the user as long as the underlying data has not changed.
+
+## Performance: cache hits vs. plain RPC
+
+Because Compute Service Clients cache consistent replicas, they eliminate redundant network calls. A benchmark calling `GetWordCount()` (cached) vs. `GetWordCountPlainRpc()` (plain RPC, bypasses caching) shows the impact:
+
+```csharp
+// Benchmarking 100K calls each — run in Release mode
+var stopwatch = Stopwatch.StartNew();
+for (int i = 0; i < 100_000; i++)
+    await chatClient.GetWordCount().ConfigureAwait(false);
+Console.WriteLine($"GetWordCount():         {stopwatch.Elapsed}");
+
+stopwatch.Restart();
+for (int i = 0; i < 100_000; i++)
+    await chatClient.GetWordCountPlainRpc().ConfigureAwait(false);
+Console.WriteLine($"GetWordCountPlainRpc(): {stopwatch.Elapsed}");
+```
+
+Typical result:
+
+```text
+GetWordCount():         12.187ms      (~8M calls/s — local cache hit)
+GetWordCountPlainRpc(): 2.474s        (~40K calls/s — actual RPC)
+```
+
+A cached Compute Service Client processes roughly **8–10 million calls per second** on a single CPU core — approximately **200× faster than plain ActualLab.Rpc**, and **600–2000× faster than equivalent calls via SignalR, gRPC, or HTTP**.
+
+For full benchmark numbers see [Performance benchmarks](/advanced/performance).
+
+## Using with ComputedState\<T\>
+
+Client-side `ComputedState<T>` integrates naturally with Compute Service Clients. This is the pattern that powers real-time Blazor UI updates:
+
+```csharp
+var stateFactory = services.StateFactory();
+using var state = stateFactory.NewComputed(
+    new ComputedState<string>.Options() {
+        UpdateDelayer = FixedDelayer.Get(0.5), // 0.5 second delay before recompute
+        EventConfigurator = state1 => {
+            state1.AddEventHandler(StateEventKind.All,
+                (s, e) => Console.WriteLine($"{e}: {s.Value}"));
+        },
+    },
+    async (state, cancellationToken) => {
+        var wordCount = await chatClient.GetWordCount(cancellationToken);
+        return $"Word count: {wordCount}";
+    });
+
+await state.Update(); // ensure an up-to-date initial value
+
+await chatClient.Post("Hello, World!");
+await Task.Delay(1000);
+await chatClient.Post("One Two Three");
+await Task.Delay(1000);
+```
+
+Output:
+
+```text
+Updated: Word count: 0
+Invalidated: Word count: 0
+Updating: Word count: 0
+Updated: Word count: 2
+Invalidated: Word count: 2
+Updating: Word count: 2
+Updated: Word count: 5
+```
+
+State lifecycle:
+
+- **Updated** — state was computed or recomputed
+- **Invalidated** — the underlying `Computed<T>` was marked stale (server sent `Invalidate`)
+- **Updating** — state is about to recompute (after the `UpdateDelayer` delay)
+
+## Blazor Server vs. WebAssembly
+
+Because the interface is shared, the same Blazor component works in both rendering modes without modification:
+
+- **Blazor Server** — the component's DI container resolves the real `ChatService` directly; no RPC involved
+- **Blazor WebAssembly / MAUI** — the DI container resolves the Compute Service Client; invalidations flow over WebSocket from the server
+
+See [Blazor components](/blazor/components) for component-level integration details.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="ActualLab.Rpc overview" icon="network-wired" href="/distributed/rpc-overview">
+    Learn about the underlying RPC transport, performance benchmarks, and configuration options.
+  </Card>
+  <Card title="Operations Framework" icon="arrows-spin" href="/distributed/operations-framework">
+    Ensure invalidations reach all server instances in a multi-host deployment.
+  </Card>
+  <Card title="Blazor components" icon="bolt" href="/blazor/components">
+    Wire Compute Service Clients to Blazor's render cycle for automatic real-time UI updates.
+  </Card>
+  <Card title="RPC reference" icon="brackets-curly" href="/reference/rpc">
+    Complete API reference for `RemoteComputed<T>`, `RpcStream<T>`, `RpcHub`, and related types.
+  </Card>
+</CardGroup>

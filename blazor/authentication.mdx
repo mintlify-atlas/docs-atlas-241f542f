@@ -1,0 +1,511 @@
+---
+title: "Authentication in Fusion Blazor apps"
+description: "How to integrate ASP.NET Core authentication with Fusion's real-time session model, propagate auth state to Blazor components, and manage user sessions."
+---
+
+Fusion's authentication layer wraps ASP.NET Core's standard auth pipeline with a real-time compute model. When a user signs in or out, the change propagates immediately to every connected client — no polling, no page reload. Components that depend on auth state re-render automatically, just like any other compute-service dependency.
+
+<Warning>
+Fusion's built-in authentication is a **starting point, not a final solution**. The OAuth implementation was added primarily to demonstrate how authentication can work with Fusion's real-time model. The underlying code is fairly complex and relies heavily on generics to cover many general cases.
+
+**Our recommendation**: Start with Fusion's authentication to get your app working quickly. As your app matures, consider [switching to standalone authentication](https://github.com/ActualLab/Fusion/pull/61) — extracting the auth types directly into your project and simplifying them to match your specific needs. The [Standalone Authentication PR](https://github.com/ActualLab/Fusion/pull/61) demonstrates exactly this approach using the TodoApp sample.
+</Warning>
+
+## Required packages
+
+| Package | Purpose |
+|---------|---------|
+| `ActualLab.Fusion.Ext.Contracts` | Client-side: `IAuth`, `User`, `Session`, `SessionInfo` |
+| `ActualLab.Fusion.Ext.Services` | Server-side: `InMemoryAuthService`, `DbAuthService`, `IAuthBackend` |
+| `ActualLab.Fusion.Server` | Server-side: `SessionMiddleware`, `ServerAuthHelper`, auth endpoints |
+| `ActualLab.Fusion.Blazor.Authentication` | Blazor: `AuthStateProvider`, `ClientAuthHelper`, `CascadingAuthState` |
+| `ActualLab.Fusion.EntityFramework` | Required for `DbAuthService` (database-backed storage) |
+
+<Tip>
+`ActualLab.Fusion.Server` automatically references `ActualLab.Fusion.Ext.Services` and `ActualLab.Fusion.Ext.Contracts`. For Blazor apps, adding `ActualLab.Fusion.Blazor.Authentication` pulls in `ActualLab.Fusion.Ext.Contracts`.
+</Tip>
+
+## Session
+
+A `Session` identifies a user's connection to the server. It is a simple string stored in an HTTP-only cookie.
+
+```csharp
+public sealed class Session : IHasId<string>, IEquatable<Session>
+{
+    public static Session Null    { get; } = null!;  // Graceful null bypass
+    public static Session Default { get; } = new("~"); // Used by WASM clients
+
+    public string Id   { get; }   // Unique session identifier
+    public string Hash { get; }   // Short display hash
+}
+```
+
+When you call `services.AddFusion()`, two scoped services are registered automatically:
+
+```csharp
+services.AddScoped<ISessionResolver>(c => new SessionResolver(c));
+services.AddScoped(c => c.GetRequiredService<ISessionResolver>().Session);
+```
+
+- **`ISessionResolver`** keeps track of the current session and lets you get or set it.
+- **`Session`** (scoped) resolves via `ISessionResolver`, so injecting `Session` gives you the current request's session.
+
+### SessionMiddleware
+
+`SessionMiddleware` reads the session cookie on every request and sets `ISessionResolver.Session`. If no cookie is present it creates a new session and writes the cookie in the response.
+
+Enable it in your app pipeline:
+
+```csharp
+app.UseFusionSession(); // Must be called before UseRouting/UseAuthentication
+```
+
+### Session in WebAssembly
+
+Because the session cookie is HTTP-only, the WASM client cannot read it. Fusion uses `Session.Default` (the literal string `"~"`) as a placeholder. The server-side `RpcDefaultSessionReplacer` middleware substitutes it with the real cookie-based session transparently.
+
+Configure the WASM client in `App.razor`:
+
+```razor
+@using ActualLab.OS
+@inherits CircuitHubComponentBase
+
+<CascadingAuthState UsePresenceReporter="true">
+    <Router AppAssembly="@typeof(Program).Assembly">
+        <Found Context="routeData">
+            <RouteView RouteData="@routeData" DefaultLayout="@typeof(MainLayout)" />
+        </Found>
+        <NotFound>
+            <LayoutView Layout="@typeof(MainLayout)">
+                <p>Sorry, there's nothing at this address.</p>
+            </LayoutView>
+        </NotFound>
+    </Router>
+</CascadingAuthState>
+
+@code {
+    private ISessionResolver SessionResolver => CircuitHub.SessionResolver;
+
+    [Parameter] public string SessionId     { get; set; } = "";
+    [Parameter] public string RenderModeKey { get; set; } = "";
+
+    protected override void OnInitialized()
+    {
+        if (OSInfo.IsWebAssembly) {
+            // RPC substitutes Session.Default with the real cookie-based session on the server
+            SessionResolver.Session = Session.Default;
+            var rootServices = Services.Commander().Services;
+            _ = rootServices.HostedServices().Start();
+        }
+        else {
+            // On Blazor Server the real session ID is passed from _HostPage.razor
+            SessionResolver.Session = new Session(SessionId);
+        }
+
+        if (CircuitHub.IsInteractive)
+            CircuitHub.Initialize(this.GetDispatcher(), RenderModeDef.GetOrDefault(RenderModeKey));
+    }
+}
+```
+
+## IAuth — the client-facing auth interface
+
+`IAuth` is a Compute Service. Its methods are tracked by Fusion's dependency system, so any component that calls them will automatically re-render when auth state changes.
+
+Key `IAuth` methods you call from components or services:
+
+| Method | Description |
+|--------|-------------|
+| `GetUser(Session, ct)` | Returns the authenticated `User`, or an anonymous user |
+| `GetSessionInfo(Session, ct)` | Returns `SessionInfo` (timestamps, IP, user agent) |
+| `IsSignOutForced(Session, ct)` | Returns `true` if the session was forcibly invalidated |
+| `GetOptions(Session, ct)` | Returns the key-value option set attached to the session |
+
+### Using IAuth in a component
+
+```razor
+@page "/myOrders"
+@inherits ComputedStateComponent<List<OrderHeaderDto>>
+@inject IOrderService OrderService
+@inject IAuth Auth
+@inject Session Session
+
+@{
+    var orders = State.Value;
+}
+
+@* Render orders here *@
+
+@code {
+    protected override async Task<List<OrderHeaderDto>> ComputeState(CancellationToken ct)
+    {
+        // .Require() throws if user is null (unauthenticated)
+        var user = await Auth.GetUser(Session, ct).Require();
+
+        if (!user.Claims.ContainsKey("required-claim"))
+            return new List<OrderHeaderDto>();
+
+        return await OrderService.GetMyOrders(Session, ct);
+    }
+}
+```
+
+Because `IAuth.GetUser` is a compute method, the result of `ComputeState` above is automatically invalidated whenever the user's auth state changes — no extra wiring needed.
+
+## AuthStateProvider
+
+`AuthStateProvider` is Fusion's implementation of Blazor's `AuthenticationStateProvider`. It creates a `ComputedState<AuthState>` backed by `IAuth` calls. When authentication changes on the server, the state is invalidated, recomputed, and `NotifyAuthenticationStateChanged` fires — updating all `AuthorizeView` and `[CascadingParameter]` auth consumers.
+
+### AuthState
+
+`AuthState` extends Blazor's `AuthenticationState` with Fusion-specific fields:
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `User` | `User?` | The authenticated Fusion user, or `null` |
+| `IsSignOutForced` | `bool` | `true` if the session was forcibly invalidated |
+
+Access it from any component with a cascading parameter:
+
+```razor
+@code {
+    [CascadingParameter]
+    private Task<AuthState>? AuthStateTask { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (AuthStateTask != null) {
+            var authState = await AuthStateTask;
+            var user        = authState.User;
+            var isForced    = authState.IsSignOutForced;
+        }
+    }
+}
+```
+
+### Forced sign-out
+
+When `AuthState.IsSignOutForced` becomes `true`, `CascadingAuthState` reloads the page automatically. This ensures users are properly signed out even in WebAssembly mode where the server cannot push a navigation command directly.
+
+## CascadingAuthState
+
+`CascadingAuthState` is a Razor component that wraps its children in `CascadingAuthenticationState` and subscribes to `AuthStateProvider.AuthenticationStateChanged`. Place it at the root of your component tree — typically in `App.razor` or `Routes.razor`:
+
+```razor
+<CascadingAuthState UsePresenceReporter="true">
+    <Router AppAssembly="typeof(App).Assembly">
+        <Found Context="routeData">
+            <AuthorizeRouteView RouteData="routeData"
+                                DefaultLayout="typeof(MainLayout)">
+                <NotAuthorized>
+                    <RedirectToLogin />
+                </NotAuthorized>
+            </AuthorizeRouteView>
+        </Found>
+        <NotFound>
+            <p>Page not found.</p>
+        </NotFound>
+    </Router>
+</CascadingAuthState>
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `ChildContent` | `RenderFragment` | Required | Child content to render |
+| `UsePresenceReporter` | `bool` | `false` | Start the `PresenceReporter` background worker on initialization |
+
+## ClientAuthHelper
+
+`ClientAuthHelper` provides client-side sign-in and sign-out operations by calling JavaScript functions defined in `fusionAuth.js` (bundled with `ActualLab.Fusion.Blazor.Authentication`).
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `GetSchemas()` | Returns the list of available auth providers from JavaScript |
+| `SignIn(schema?)` | Initiates sign-in via the named provider (or the default) |
+| `SignOut()` | Client-side sign-out via JavaScript redirect |
+| `SignOut(session, force)` | Server-side sign-out command |
+| `SignOutEverywhere(force)` | Signs out all sessions for the current user |
+| `Kick(session, otherSessionHash, force)` | Terminates a specific other session |
+
+### Sign in and sign out buttons
+
+```razor
+@inject ClientAuthHelper AuthHelper
+
+<div class="auth-buttons">
+    @if (User == null) {
+        @foreach (var (name, displayName) in await AuthHelper.GetSchemas()) {
+            <button @onclick="() => AuthHelper.SignIn(name)">
+                Sign in with @displayName
+            </button>
+        }
+    } else {
+        <span>Welcome, @User.Name</span>
+        <button @onclick="() => AuthHelper.SignOut()">Sign Out</button>
+        <button @onclick="() => AuthHelper.SignOutEverywhere()">Sign Out Everywhere</button>
+    }
+</div>
+```
+
+### JavaScript requirements
+
+`ClientAuthHelper` expects the following JavaScript object to be defined (the bundled `fusionAuth.js` provides a template):
+
+```javascript
+window.FusionAuth = {
+    schemas: [
+        { name: "Google",    displayName: "Google" },
+        { name: "Microsoft", displayName: "Microsoft" }
+    ],
+    signIn: function(schema) {
+        window.location.href = `/signIn/${schema}`;
+    },
+    signOut: function() {
+        window.location.href = '/signOut';
+    }
+};
+```
+
+## How auth state propagates in real-time
+
+The propagation chain works as follows:
+
+1. A user signs in or out — ASP.NET Core auth state changes.
+2. `_HostPage.razor` calls `ServerAuthHelper.UpdateAuthState(HttpContext)` on every page load, syncing ASP.NET Core auth into Fusion's `IAuth` compute service.
+3. `IAuth.GetUser(session)` is invalidated for the affected session.
+4. `AuthStateProvider`'s `ComputedState<AuthState>` recomputes automatically.
+5. `NotifyAuthenticationStateChanged` fires, updating all `AuthorizeView` and `[CascadingParameter]` consumers in every connected circuit.
+
+Because sign-in and sign-out redirect the browser through `_HostPage.razor`, the sync happens at the right moment without any manual call.
+
+## _HostPage.razor integration
+
+The host page syncs ASP.NET Core auth into Fusion and passes the session ID down to the interactive `App` component:
+
+```razor
+@using ActualLab.Fusion.Blazor
+@using ActualLab.Fusion.Server.Authentication
+@using ActualLab.Fusion.Server.Endpoints
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <base href="/" />
+    <script src="_content/ActualLab.Fusion.Blazor.Authentication/scripts/fusionAuth.js"></script>
+    <script>
+        window.FusionAuth.schemas = "@_authSchemas";
+    </script>
+    <HeadOutlet @rendermode="@(_renderMode?.Mode)" />
+</head>
+<body>
+    <App @rendermode="@(_renderMode?.Mode)"
+         SessionId="@_sessionId"
+         RenderModeKey="@(_renderMode?.Key)" />
+    <script src="_framework/blazor.web.js"></script>
+</body>
+</html>
+
+@code {
+    private bool          _isInitialized;
+    private RenderModeDef? _renderMode;
+    private string         _authSchemas = "";
+    private string         _sessionId   = "";
+
+    [Inject] private ServerAuthHelper ServerAuthHelper { get; init; } = null!;
+    [CascadingParameter] private HttpContext HttpContext { get; set; } = null!;
+
+    public override async Task SetParametersAsync(ParameterView parameters)
+    {
+        if (!_isInitialized) {
+            _isInitialized = true;
+            parameters.SetParameterProperties(this);
+            if (HttpContext.AcceptsInteractiveRouting())
+                _renderMode = RenderModeEndpoint.GetRenderMode(HttpContext);
+            await ServerAuthHelper.UpdateAuthState(HttpContext);
+            _authSchemas = await ServerAuthHelper.GetSchemas(HttpContext);
+            _sessionId   = ServerAuthHelper.Session.Id;
+        }
+        await base.SetParametersAsync(parameters);
+    }
+}
+```
+
+## Complete setup
+
+<Steps>
+  <Step title="Register server-side services">
+    ```csharp
+    var fusion       = services.AddFusion(RpcServiceMode.Server, true);
+    var fusionServer = fusion.AddWebServer();
+    fusionServer.AddAuthEndpoints();
+
+    // Use in-memory storage for development, DbAuthService for production
+    fusion.AddInMemoryAuthService();
+    // fusion.AddDbAuthService<AppDbContext, long>();
+
+    fusionServer.ConfigureAuthEndpoint(_ => new() {
+        DefaultSignInScheme = MicrosoftAccountDefaults.AuthenticationScheme,
+        SignInPropertiesBuilder = (_, p) => { p.IsPersistent = true; },
+    });
+    fusionServer.ConfigureServerAuthHelper(_ => new() {
+        NameClaimKeys = [], // Fall back to ClaimsPrincipal.Identity.Name
+    });
+
+    // ASP.NET Core auth
+    services.AddAuthentication(o => {
+        o.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+    }).AddCookie(o => {
+        o.LoginPath  = "/signIn";
+        o.LogoutPath = "/signOut";
+        o.ExpireTimeSpan = TimeSpan.FromDays(7);
+        o.SlidingExpiration = true;
+    }).AddGitHub(o => {   // Any OAuth provider works
+        o.ClientId     = "...";
+        o.ClientSecret = "...";
+        o.Scope.Add("read:user");
+        o.Scope.Add("user:email");
+        o.CorrelationCookie.SameSite = SameSiteMode.Lax;
+    });
+
+    // Blazor + auth integration
+    services.AddServerSideBlazor();
+    services.AddRazorComponents()
+        .AddInteractiveServerComponents()
+        .AddInteractiveWebAssemblyComponents();
+    fusion.AddBlazor()
+        .AddAuthentication()
+        .AddPresenceReporter();
+    ```
+  </Step>
+  <Step title="Configure the app pipeline">
+    ```csharp
+    app.UseWebSockets(new WebSocketOptions {
+        KeepAliveInterval = TimeSpan.FromSeconds(30),
+    });
+    app.UseFusionSession();     // Must come first
+    app.UseRouting();
+    app.UseAuthentication();
+    app.UseAntiforgery();
+
+    app.MapStaticAssets();
+    app.MapRazorComponents<_HostPage>()
+        .AddInteractiveServerRenderMode()
+        .AddInteractiveWebAssemblyRenderMode()
+        .AddAdditionalAssemblies(typeof(App).Assembly);
+
+    app.MapRpcWebSocketServer();
+    app.MapFusionAuthEndpoints();
+    app.MapFusionRenderModeEndpoints();
+    ```
+  </Step>
+  <Step title="Register client-side services (WebAssembly)">
+    ```csharp
+    var fusion = services.AddFusion();
+    fusion.AddAuthClient();
+    fusion.AddBlazor()
+        .AddAuthentication()
+        .AddPresenceReporter();
+
+    fusion.AddClient<IMyService>();
+    fusion.Rpc.AddWebSocketClient(builder.HostEnvironment.BaseAddress);
+
+    services.AddScoped<IUpdateDelayer>(c => new UpdateDelayer(c.UIActionTracker(), 0.25));
+    ```
+  </Step>
+  <Step title="Add CascadingAuthState to App.razor">
+    ```razor
+    <CascadingAuthState UsePresenceReporter="true">
+        <Router AppAssembly="typeof(App).Assembly">
+            <Found Context="routeData">
+                <AuthorizeRouteView RouteData="routeData"
+                                    DefaultLayout="typeof(MainLayout)">
+                    <NotAuthorized>
+                        <p>You are not authorized.</p>
+                    </NotAuthorized>
+                </AuthorizeRouteView>
+            </Found>
+            <NotFound>
+                <p>Page not found.</p>
+            </NotFound>
+        </Router>
+    </CascadingAuthState>
+    ```
+  </Step>
+  <Step title="Use auth state in components">
+    ```razor
+    @inherits ComputedStateComponent<UserData>
+    @inject IUserService UserService
+
+    <AuthorizeView>
+        <Authorized>
+            @if (State.HasValue) {
+                <p>Welcome, @State.Value.Name!</p>
+                <p>You have @State.Value.UnreadMessages unread messages.</p>
+            }
+        </Authorized>
+        <NotAuthorized>
+            <p>Please sign in to continue.</p>
+        </NotAuthorized>
+    </AuthorizeView>
+
+    @code {
+        [CascadingParameter]
+        private Task<AuthState>? AuthStateTask { get; set; }
+
+        protected override async Task<UserData> ComputeState(CancellationToken ct)
+        {
+            var authState = await AuthStateTask!;
+            if (authState.User == null)
+                return UserData.Empty;
+
+            return await UserService.GetUserData(authState.User.Id, ct);
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+## PresenceReporter
+
+`PresenceReporter` is an optional background worker that periodically calls `IAuth.UpdatePresence(session)` to tell the server which users are actively using the application. This powers "users online" indicators and session management features.
+
+Enable it by passing `UsePresenceReporter="true"` to `CascadingAuthState` (shown above), or start it manually:
+
+```razor
+@inject PresenceReporter PresenceReporter
+
+@code {
+    protected override void OnInitialized()
+    {
+        PresenceReporter.Start();
+    }
+}
+```
+
+Register it in DI:
+
+```csharp
+fusion.AddBlazor()
+    .AddAuthentication()
+    .AddPresenceReporter();
+```
+
+## What's next
+
+<CardGroup cols={2}>
+  <Card title="Blazor components" href="/blazor/components">
+    Build real-time components with ComputedStateComponent&lt;T&gt;.
+  </Card>
+  <Card title="UICommander" href="/blazor/ui-commander">
+    Execute commands from UI and get instant feedback.
+  </Card>
+  <Card title="Compute Services" href="/concepts/compute-services">
+    Understand the compute model that powers real-time auth propagation.
+  </Card>
+  <Card title="RPC Overview" href="/distributed/rpc-overview">
+    Learn how the server exposes Compute Services to WebAssembly clients.
+  </Card>
+</CardGroup>
